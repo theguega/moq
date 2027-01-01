@@ -462,6 +462,10 @@
           ]
           ++ lib.optionals (!stdenv.hostPlatform.isDarwin) [ ninja ];
 
+        # Blood (blood/moq) so `just blood check` runs instead of skipping. It builds its
+        # bindings generator, uniffi-bindgen-blood, from rs/uniffi-bindgen.
+        bloodDeps = [ (import ./nix/blood.nix { inherit pkgs; }) ];
+
         # Apply our overlay to get the package definitions
         overlayPkgs = pkgs.extend self.overlays.default;
 
@@ -470,7 +474,7 @@
         # In the shells whose workflows build and publish moq-auth.
         snek = rattle2.packages.${system}.snek;
 
-        ffiDeps = cppDeps ++ ktDeps ++ goDeps;
+        ffiDeps = cppDeps ++ bloodDeps ++ ktDeps ++ goDeps;
 
         mkDevShell =
           {

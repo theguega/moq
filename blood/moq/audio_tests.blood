@@ -1,0 +1,596 @@
+namespace moq.audio
+
+/// Something the test needs was not there.
+@derive(Copy)
+struct Missing {}
+
+priv fn some<T: ?Discard>(move found: Option<T>) -> T fails { Missing } {
+    let .Some(value) = move found else { fail Missing {} }
+    value
+}
+
+priv fn us(value: u64) -> moq.Timestamp { moq.Timestamp { value, scale: .Some(1_000_000) } }
+
+/// Every group a track still holds, so a late reader loses nothing.
+priv fn backlog() -> Option<moq.Delay> { .Some(moq.Delay { min: .None, max: .None }) }
+
+/// Interleaved samples from `start` on, one frequency per channel.
+priv fn tone(start: u64, samples: u64, hz: [u32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(samples * hz.len())
+    for i in start..start + samples {
+        for f in hz { out.push((0.5 * std.f64.sin(std.f64.TAU * f.to_f64() * i.to_f64() / 48_000.0)).to_f32()) }
+    }
+    out
+}
+
+/// Interleaved samples laid out as `format` names.
+priv fn pack(format: moq.audio.SampleFormat, samples: [f32], channels: u64) -> Vec<u8> needs { moq.Native } {
+    let name = format.name()
+    let planar = name.ends_with("-planar")
+    let count = samples.len() / channels
+    let out = Vec.new<u8>()
+    for i in 0..samples.len() {
+        let x = if planar { samples[(i % count) * channels + i / count] } else { samples[i] }
+        if name.starts_with("f32") {
+            out.push_u32_le(x.to_bits())
+        } else if name.starts_with("s16") {
+            out.push_u16_le((x * 32_767.0).to_i16().to_u16())
+        } else if name.starts_with("s32") {
+            out.push_u32_le((x * 2_000_000_000.0).to_i32().to_u32())
+        } else {
+            out.push((x * 127.0 + 128.0).to_u8())
+        }
+    }
+    out
+}
+
+/// One channel of PCM laid out as `format` names.
+priv fn channel(format: moq.audio.SampleFormat, data: [u8], channels: u64, index: u64) -> Vec<f32> needs { moq.Native } {
+    let name = format.name()
+    let width = if name.starts_with("u8") { 1 } else if name.starts_with("s16") { 2 } else { 4 }
+    let count = data.len() / width / channels
+    let out = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let at = width * (if name.ends_with("-planar") { index * count + i } else { i * channels + index })
+        out.push(if name.starts_with("f32") {
+            f32.from_bits(std.bytes.load_u32_le(data, at))
+        } else if name.starts_with("s16") {
+            std.bytes.load_i16_le(data, at).to_f32() / 32_768.0
+        } else if name.starts_with("s32") {
+            std.bytes.load_i32_le(data, at).to_f32() / 2_147_483_648.0
+        } else {
+            (data[at].to_f32() - 128.0) / 128.0
+        })
+    }
+    out
+}
+
+/// Whether `samples` at `rate` are `tone` at `hz`: its loudness, and a crossing each half period.
+priv fn sounds_like(samples: [f32], rate: u64, hz: u64) -> bool {
+    let (power, crossings) = (0.0f64, 0u64)
+    for i in 0..samples.len() {
+        power += samples[i].to_f64() * samples[i].to_f64()
+        if i > 0 && (samples[i] < 0.0) != (samples[i - 1] < 0.0) { crossings += 1 }
+    }
+    let loudness = std.f64.sqrt(power / samples.len().to_f64())
+    let expected = 2 * hz * samples.len() / rate
+    // Half scale is 0.354; a codec takes liberties.
+    loudness > 0.3 && loudness < 0.4 && crossings + 2 >= expected && crossings <= expected + 2
+}
+
+priv fn catalog(source: moq.BroadcastConsumer) -> moq.media.Catalog needs { moq.Native } fails { moq.Error, Missing } {
+    let reader = moq.media.CatalogConsumer.subscribe(source, std.time.millis(0))?
+    defer moq.media.CatalogConsumer.release(move reader)
+    some(reader.next()?)?
+}
+
+priv fn mono() -> moq.audio.EncoderInput { moq.audio.EncoderInput { format: moq.audio.SampleFormat.f32(), sample_rate: 48_000, channels: 1 } }
+
+priv fn opus() -> moq.audio.EncoderOutput { moq.audio.EncoderOutput { codec: moq.audio.Codec.opus() } }
+
+/// A mono Opus microphone fed f32.
+priv fn microphone(broadcast: moq.BroadcastProducer) -> moq.audio.Producer needs { moq.Native } fails { moq.Error } {
+    let listing = moq.media.CatalogProducer.new(broadcast)?
+    defer moq.media.CatalogProducer.release(move listing)
+    moq.audio.Producer.new(listing, moq.audio.ProducerOptions { input: mono(), output: opus(), track: .Some("mic") })?
+}
+
+/// Whether `producer` holds a share of a session's bandwidth.
+priv fn claims(producer: moq.audio.Producer) -> bool needs { moq.Native } {
+    let .Some(reservation) = producer.reservation() else { return false }
+    reservation.release()
+    true
+}
+
+/// 20 ms of a 400 Hz tone, the `index`th.
+priv fn speak(producer: moq.audio.Producer, index: u64, at: u64) needs { moq.Native } fails { moq.Error } {
+    producer.write(moq.audio.Frame { timestamp: us(at), data: pack(moq.audio.SampleFormat.f32(), tone(index * 960, 960, [400]), 1) })?
+}
+
+/// Everything decoded, as the samples of all frames and a line for each break.
+priv struct Heard {
+    format: moq.audio.SampleFormat
+    channels: u64
+    samples: Vec<Vec<f32>> = []
+    first: Option<u64> = .None
+    breaks: Vec<str> = []
+}
+
+priv fn hear(reader: moq.audio.Consumer, format: moq.audio.SampleFormat) -> Heard needs { moq.Native } fails { moq.Error } {
+    let heard = Heard { format, channels: reader.channels().to_u64() }
+    for _ in 0..heard.channels { heard.samples.push([]) }
+    while true {
+        let .Some(read) = reader.next()? else { return heard }
+        match read {
+            .Frame { frame } => {
+                if heard.first is .None { heard.first = .Some(frame.timestamp.value) }
+                for i in 0..heard.channels { heard.samples[i].append_copy(channel(format, frame.data, heard.channels, i)) }
+            }
+            .Gap { timestamp, duration } => heard.breaks.push("gap@${timestamp.value}+${duration.ns / 1000}")
+            .End { end } => heard.breaks.push("end@${end.value}")
+            .Unknown => heard.breaks.push("unknown")
+        }
+    }
+    heard
+}
+
+/// The refusal of a call that makes a handle, released if it made one after all.
+priv fn refused<T: ?Discard>(move made: Result<T, moq.Error>, release: (move T) -> ()) -> Option<moq.Error> {
+    match move made {
+        .Ok(handle) => {
+            release(move handle)
+            .None
+        }
+        .Err(error) => .Some(error)
+    }
+}
+
+test "codecs and sample formats are named values" {
+    provide { moq.Native } {
+        let (aac, opus) = (moq.audio.Codec.aac(), moq.audio.Codec.opus())
+        assert aac.name() == "aac" && opus.name() == "opus"
+        assert aac == moq.audio.Codec.aac() && aac != opus
+        assert "$aac $opus" == "Codec.aac Codec.opus"
+        let formats = [
+            moq.audio.SampleFormat.f32(), moq.audio.SampleFormat.f32_planar(), moq.audio.SampleFormat.s16(), moq.audio.SampleFormat.s16_planar(),
+            moq.audio.SampleFormat.s32(), moq.audio.SampleFormat.s32_planar(), moq.audio.SampleFormat.u8(), moq.audio.SampleFormat.u8_planar(),
+        ]
+        assert formats.map { f => f.name() } == ["f32", "f32-planar", "s16", "s16-planar", "s32", "s32-planar", "u8", "u8-planar"]
+        assert "${formats[1]} ${formats[7]}" == "SampleFormat.f32_planar SampleFormat.u8_planar"
+        for i in 0..8 {
+            for j in 0..8 { assert (formats[i] == formats[j]) == (i == j) }
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "an encoder's packets play back as the tone it was given" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let encoder = moq.audio.Encoder.open(moq.audio.EncoderOutput { codec: moq.audio.Codec.opus(), sample_rate: .Some(48_000), channels: .Some(1), bitrate: .Some(64_000), frame_duration: .Some(std.time.millis(20)) })?
+        defer moq.audio.Encoder.release(move encoder)
+        assert encoder.frame_size()? == 960
+        let init = encoder.track_init()?
+        assert init.format == moq.media.AudioFormat.opus()
+        assert init.data[..8] == b"OpusHead" && init.data[9] == 1
+        assert encoder.receive()? == .None
+
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let media = moq.media.TrackProducer.audio(broadcast, .Named(.Some("mic")), init)?
+        defer moq.media.TrackProducer.release(move media)
+        let packets: Vec<moq.audio.Packet> = []
+        for i in 0..50 {
+            encoder.encode(tone(i * 960, 960, [400]))?
+            while true {
+                let .Some(packet) = encoder.receive()? else { break }
+                packets.push(packet)
+            }
+        }
+        // Half a frame more, which finishing pads to a whole one.
+        let finished = encoder.finish(tone(48_000, 480, [400]))?
+        assert finished.packets.len() > 0 && finished.discard_padding > 0
+        packets.append_cloned(finished.packets)
+        for i in 0..packets.len() { media.write_frame(moq.Frame { payload: packets[i].data.clone(), timestamp: us(i * 20_000) })? }
+        media.finish()?
+
+        let output = moq.audio.DecoderOutput { format: moq.audio.SampleFormat.f32(), delay: backlog() }
+        let reader = moq.audio.Consumer.subscribe(source, moq.audio.TrackConfig { id: "mic", rendition: catalog(source)?.audio.get("mic")?, output })?
+        defer moq.audio.Consumer.release(move reader)
+        assert reader.channels() == 1 && reader.sample_rate() == 48_000
+        let heard = hear(reader, output.format)?
+        assert heard.breaks == []
+        assert sounds_like(heard.samples[0][4800..43_200], 48_000, 400)
+    }
+}
+
+@timeout(ms: 60_000)
+test "an encoder follows its bitrate and ends once" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let encoder = moq.audio.Encoder.open(moq.audio.EncoderOutput { codec: moq.audio.Codec.opus(), bitrate: .Some(256_000), frame_duration: .Some(std.time.millis(10)) })?
+        defer moq.audio.Encoder.release(move encoder)
+        // Stereo by default.
+        assert encoder.frame_size()? == 480
+        assert encoder.track_init()?.data[9] == 2
+        let sizes: Vec<u64> = []
+        for bitrate in [256_000u64, 16_000] {
+            encoder.set_bitrate(bitrate)?
+            let size = 0
+            for i in 0..20 {
+                encoder.encode(tone(i * 480, 480, [400, 1000]))?
+                encoder.flush()?
+                while true {
+                    let .Some(packet) = encoder.receive()? else { break }
+                    size += packet.data.len()
+                }
+            }
+            sizes.push(size)
+        }
+        assert sizes[1] * 2 < sizes[0]
+
+        // One sample short, and none at all.
+        assert (try encoder.encode(tone(0, 479, [400, 1000]))) is .Err(moq.Error.Audio { .. })
+        assert (try encoder.encode([])) is .Err(moq.Error.Audio { .. })
+        assert encoder.finish([])?.discard_padding <= 480
+        assert (try encoder.encode(tone(0, 480, [400, 1000]))) == .Err(.Closed)
+        assert (try encoder.receive()) == .Err(.Closed)
+        assert (try encoder.finish([])) == .Err(.Closed)
+        encoder.close()
+
+        let closed = moq.audio.Encoder.open(opus())?
+        defer moq.audio.Encoder.release(move closed)
+        closed.close()
+        closed.close()
+        assert (try closed.frame_size()) == .Err(.Closed)
+        assert (try closed.track_init()) == .Err(.Closed)
+        assert (try closed.flush()) == .Err(.Closed)
+        assert (try closed.set_bitrate(1)) == .Err(.Closed)
+
+        for odd in [std.time.millis(15), std.time.millis(0)] {
+            let error = refused(try moq.audio.Encoder.open(moq.audio.EncoderOutput { codec: moq.audio.Codec.opus(), frame_duration: .Some(odd) })) { move e => e.release() }
+            assert error is .Some(moq.Error.Audio { .. })
+        }
+        let finest = moq.audio.Encoder.open(moq.audio.EncoderOutput { codec: moq.audio.Codec.opus(), frame_duration: .Some(std.time.nanos(2_500_000)) })?
+        defer moq.audio.Encoder.release(move finest)
+        assert finest.frame_size()? == 120
+    }
+}
+
+@timeout(ms: 60_000)
+test "every sample format carries both channels" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let formats = [
+            moq.audio.SampleFormat.f32(), moq.audio.SampleFormat.f32_planar(), moq.audio.SampleFormat.s16(), moq.audio.SampleFormat.s16_planar(),
+            moq.audio.SampleFormat.s32(), moq.audio.SampleFormat.s32_planar(), moq.audio.SampleFormat.u8(), moq.audio.SampleFormat.u8_planar(),
+        ]
+        for i in 0..formats.len() {
+            // Written in one and read in the next, so no mistake in one cancels out.
+            let (written, read) = (formats[i], formats[(i + 1) % formats.len()])
+            let broadcast = moq.BroadcastProducer.new()?
+            defer moq.BroadcastProducer.release(move broadcast)
+            let source = broadcast.consume()?
+            defer moq.BroadcastConsumer.release(move source)
+            let listing = moq.media.CatalogProducer.new(broadcast)?
+            defer moq.media.CatalogProducer.release(move listing)
+            let producer = moq.audio.Producer.new(listing, moq.audio.ProducerOptions { input: moq.audio.EncoderInput { format: written, sample_rate: 48_000, channels: 2 }, output: opus() })?
+            defer moq.audio.Producer.release(move producer)
+            let demand = producer.demand()?
+            defer moq.TrackDemand.release(move demand)
+            let config = catalog(source)?.audio.get(demand.name())?
+            assert config.codec == "opus" && config.channel_count == 2 && config.sample_rate == 48_000
+            let reader = moq.audio.Consumer.subscribe(source, moq.audio.TrackConfig { id: demand.name(), rendition: config, output: moq.audio.DecoderOutput { format: read, delay: backlog(), estimate: false } })?
+            defer moq.audio.Consumer.release(move reader)
+            assert reader.channels() == 2
+            for n in 0..20 { producer.write(moq.audio.Frame { timestamp: us(n * 20_000), data: pack(written, tone(n * 960, 960, [400, 1000]), 2) })? }
+            producer.finish()?
+            let heard = hear(reader, read)?
+            assert heard.breaks == ["end@400000"]
+            assert sounds_like(heard.samples[0][4800..14_400], 48_000, 400)
+            assert sounds_like(heard.samples[1][4800..14_400], 48_000, 1000)
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "audio resamples and remixes to what the reader asks for" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let listing = moq.media.CatalogProducer.new(broadcast)?
+        defer moq.media.CatalogProducer.release(move listing)
+        // Encoded at another rate and layout than it was captured in.
+        let output = moq.audio.EncoderOutput { codec: moq.audio.Codec.opus(), sample_rate: .Some(24_000), channels: .Some(1), bitrate: .Some(48_000) }
+        let producer = moq.audio.Producer.new(listing, moq.audio.ProducerOptions { input: moq.audio.EncoderInput { format: moq.audio.SampleFormat.f32(), sample_rate: 48_000, channels: 2 }, output, track: .Some("mic") })?
+        defer moq.audio.Producer.release(move producer)
+        let config = catalog(source)?.audio.get("mic")?
+        assert config.channel_count == 1 && config.bitrate == .Some(48_000)
+        let reader = moq.audio.Consumer.subscribe(source, moq.audio.TrackConfig { id: "mic", rendition: config, output: moq.audio.DecoderOutput { format: moq.audio.SampleFormat.f32(), sample_rate: .Some(16_000), channels: .Some(2), delay: backlog(), start: .Some(.Oldest) } })?
+        defer moq.audio.Consumer.release(move reader)
+        assert reader.sample_rate() == 16_000 && reader.channels() == 2
+        for n in 0..20 { producer.write(moq.audio.Frame { timestamp: us(n * 20_000), data: pack(moq.audio.SampleFormat.f32(), tone(n * 960, 960, [400, 400]), 2) })? }
+        producer.finish()?
+        let heard = hear(reader, moq.audio.SampleFormat.f32())?
+        for samples in heard.samples { assert sounds_like(samples[1600..4800], 16_000, 400) }
+    }
+}
+
+@timeout(ms: 60_000)
+test "an AAC encoder describes its stream" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let encoder = moq.audio.Encoder.open(moq.audio.EncoderOutput { codec: moq.audio.Codec.aac(), sample_rate: .Some(44_100), channels: .Some(2), bitrate: .Some(128_000) })?
+        defer moq.audio.Encoder.release(move encoder)
+        assert encoder.frame_size()? == 1024
+        let init = encoder.track_init()?
+        assert init.format == moq.media.AudioFormat.aac()
+        // AudioSpecificConfig: AAC-LC, 44.1 kHz, stereo.
+        assert init.data[0] == 0x12 && init.data[1] == 0x10
+        for i in 0..4 { encoder.encode(tone(i * 1024, 1024, [400, 1000]))? }
+        let finished = encoder.finish([])?
+        assert finished.packets.len() > 0 && finished.packets.all { p => p.data.len() > 0 }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a reanchored microphone keeps the silence and ends twice" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let producer = microphone(broadcast)?
+        defer moq.audio.Producer.release(move producer)
+        // A claim needs a session's allocator.
+        assert !claims(producer)
+        let demand = producer.demand()?
+        defer moq.TrackDemand.release(move demand)
+        assert demand.name() == "mic" && !demand.wanted()
+        let reader = moq.audio.Consumer.subscribe(source, moq.audio.TrackConfig { id: "mic", rendition: catalog(source)?.audio.get("mic")?, output: moq.audio.DecoderOutput { format: moq.audio.SampleFormat.f32(), delay: backlog() } })?
+        defer moq.audio.Consumer.release(move reader)
+        demand.refresh()?
+        assert demand.wanted() || demand.wanted_changed()?
+        for i in 0..5 { speak(producer, i, i * 20_000)? }
+        producer.reanchor()?
+        for i in 0..5 { speak(producer, i, 1_000_000 + i * 20_000)? }
+        producer.finish()?
+        let heard = hear(reader, moq.audio.SampleFormat.f32())?
+        assert heard.breaks == ["end@100000", "end@1100000"]
+        // Finished, it stays listed for whoever reads back.
+        assert catalog(source)?.audio.contains("mic")
+
+        assert (try speak(producer, 0, 2_000_000)) == .Err(.Closed)
+        assert (try producer.reanchor()) == .Err(.Closed)
+        assert (try producer.finish()) == .Err(.Closed)
+        assert refused(try producer.demand()) { move d => d.release() } == .Some(moq.Error.Closed)
+    }
+}
+
+@timeout(ms: 60_000)
+test "a player holds the delay it was given" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let producer = microphone(broadcast)?
+        defer moq.audio.Producer.release(move producer)
+        let rendition = catalog(source)?.audio.get("mic")?
+        // A negative wait is over.
+        for delay in [std.time.millis(0), std.time.nanos(1_500_000), std.time.millis(80), std.time.Duration { ns: -1 }] {
+            let output = moq.audio.DecoderOutput { format: moq.audio.SampleFormat.f32(), delay: .Some(moq.Delay { min: .Some(delay), max: .None }), estimate: false }
+            let reader = moq.audio.Consumer.subscribe(source, moq.audio.TrackConfig { id: "mic", rendition: rendition.clone(), output })?
+            defer moq.audio.Consumer.release(move reader)
+            assert reader.delay() == std.time.Duration { ns: if delay.ns > 0 { delay.ns } else { 0 } }
+        }
+
+        // An estimate floors at the same field and moves with what it reads.
+        let floor = std.time.millis(1)
+        let reader = moq.audio.Consumer.subscribe(source, moq.audio.TrackConfig { id: "mic", rendition, output: moq.audio.DecoderOutput { format: moq.audio.SampleFormat.f32(), delay: .Some(moq.Delay { min: .Some(floor), max: .None }) } })?
+        defer moq.audio.Consumer.release(move reader)
+        let initial = reader.delay()
+        assert initial >= floor
+        for i in 0..3 { speak(producer, i, i * 20_000)? }
+        assert reader.next()? is .Some(.Frame { .. })
+        assert reader.delay() != initial
+
+        scope {
+            let reading = fork { try hear(reader, moq.audio.SampleFormat.f32()) }
+            reader.cancel()
+            let stopped = reading.join_ok()
+            assert stopped is .Err(.Cancelled)
+        }
+        assert (try reader.next()) == .Err(.Cancelled)
+    }
+}
+
+@timeout(ms: 60_000)
+test "a long loss reads as a gap" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let encoder = moq.audio.Encoder.open(moq.audio.EncoderOutput { codec: moq.audio.Codec.opus(), channels: .Some(1) })?
+        defer moq.audio.Encoder.release(move encoder)
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let media = moq.media.TrackProducer.audio(broadcast, .Named(.Some("mic")), encoder.track_init()?)?
+        defer moq.media.TrackProducer.release(move media)
+        for i in 0..30 {
+            encoder.encode(tone(i * 960, 960, [400]))?
+            let packet = some(encoder.receive()?)?
+            if i < 8 || i >= 18 { media.write_frame(moq.Frame { payload: packet.data, timestamp: us(i * 20_000) })? }
+        }
+        media.finish()?
+        let reader = moq.audio.Consumer.subscribe(source, moq.audio.TrackConfig { id: "mic", rendition: catalog(source)?.audio.get("mic")?, output: moq.audio.DecoderOutput { format: moq.audio.SampleFormat.f32(), delay: backlog() } })?
+        defer moq.audio.Consumer.release(move reader)
+        let heard = hear(reader, moq.audio.SampleFormat.f32())?
+        // The codec fills in the first 100 ms of the 200.
+        assert heard.breaks == ["gap@260000+100000"]
+    }
+}
+
+@timeout(ms: 60_000)
+test "a microphone refuses what it cannot encode" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let producer = microphone(broadcast)?
+        defer moq.audio.Producer.release(move producer)
+        // Not a whole sample.
+        assert (try producer.write(moq.audio.Frame { timestamp: us(0), data: [1, 2, 3] })) is .Err(moq.Error.Audio { .. })
+        producer.close()
+        producer.close()
+        assert (try speak(producer, 0, 0)) == .Err(.Closed)
+
+        let listing = moq.media.CatalogProducer.new(broadcast)?
+        defer moq.media.CatalogProducer.release(move listing)
+        let coarse = moq.audio.EncoderOutput { codec: moq.audio.Codec.opus(), frame_duration: .Some(std.time.millis(2)) }
+        assert refused(try moq.audio.Producer.new(listing, moq.audio.ProducerOptions { input: mono(), output: coarse })) { move p => p.release() } is .Some(moq.Error.Audio { .. })
+        let silent = moq.audio.EncoderInput { format: moq.audio.SampleFormat.f32(), sample_rate: 48_000, channels: 0 }
+        assert refused(try moq.audio.Producer.new(listing, moq.audio.ProducerOptions { input: silent, output: opus() })) { move p => p.release() } is .Some(moq.Error.Audio { .. })
+    }
+}
+
+@timeout(ms: 60_000)
+test "a player refuses what it cannot decode" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let producer = microphone(broadcast)?
+        defer moq.audio.Producer.release(move producer)
+        let good = catalog(source)?.audio.get("mic")?
+        let output = moq.audio.DecoderOutput { format: moq.audio.SampleFormat.f32() }
+        let flac = good.clone()
+        flac.codec = "flac"
+        let malformed = good.clone()
+        malformed.description = .Some([])
+        let crowded = good.clone()
+        crowded.channel_count = 6
+        crowded.description = .None
+        for rendition in [move flac, move malformed, move crowded] {
+            let error = refused(try moq.audio.Consumer.subscribe(source, moq.audio.TrackConfig { id: "mic", rendition: rendition.clone(), output })) { move c => c.release() }
+            assert error is .Some(moq.Error.UnsupportedConfig { .. })
+        }
+        let muted = good.clone()
+        muted.enabled = false
+        assert refused(try moq.audio.Consumer.subscribe(source, moq.audio.TrackConfig { id: "mic", rendition: muted, output })) { move c => c.release() } == .Some(moq.Error.NotFound)
+        let still = moq.audio.DecoderOutput { format: moq.audio.SampleFormat.f32(), sample_rate: .Some(0) }
+        assert refused(try moq.audio.Consumer.subscribe(source, moq.audio.TrackConfig { id: "mic", rendition: good, output: still })) { move c => c.release() } is .Some(moq.Error.Audio { .. })
+    }
+}
+
+/// Serve the next request with a microphone that says 400 ms.
+priv fn serve_microphone(broadcast: moq.BroadcastProducer, requests: moq.BroadcastRequests) needs { moq.Native } fails { moq.Error } {
+    let .Some(request) = requests.requested_track()? else { fail moq.Error.Internal("nobody asked") }
+    defer moq.TrackRequest.release(move request)
+    let listing = moq.media.CatalogProducer.new(broadcast)?
+    defer moq.media.CatalogProducer.release(move listing)
+    let producer = moq.audio.Producer.requested(listing, request, moq.audio.ProducerOptions { input: mono(), output: opus() })?
+    defer moq.audio.Producer.release(move producer)
+    for i in 0..20 { speak(producer, i, i * 20_000)? }
+    producer.finish()?
+}
+
+@timeout(ms: 60_000)
+test "a subscriber's request turns the microphone on" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let requests = broadcast.requests()?
+        defer moq.BroadcastRequests.release(move requests)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let config = moq.audio.TrackConfig {
+            id: "mic"
+            rendition: moq.media.Audio { codec: "opus", description: .None, sample_rate: 48_000, channel_count: 1, bitrate: .None, container: .Legacy }
+            output: moq.audio.DecoderOutput { format: moq.audio.SampleFormat.f32(), delay: backlog() }
+        }
+        scope {
+            let listening = fork { try moq.audio.Consumer.subscribe(source, config) }
+            let served = try serve_microphone(broadcast, requests)
+            let reader = listening.join_ok()?
+            defer moq.audio.Consumer.release(move reader)
+            served?
+            let heard = hear(reader, moq.audio.SampleFormat.f32())?
+            assert heard.breaks == ["end@400000"]
+            assert sounds_like(heard.samples[0][4800..14_400], 48_000, 400)
+        }
+    }
+}
+
+/// Accept one session and hold it until the peer leaves.
+priv fn serve_one(server: moq.Server) needs { moq.Native } fails { moq.Error } {
+    let .Some(request) = server.accept()? else { return }
+    defer moq.Request.release(move request)
+    let session = request.accept(moq.default_origins())?
+    defer moq.Session.release(move session)
+    // However it ends, it is over.
+    let _ = try session.closed()
+}
+
+@timeout(ms: 60_000)
+test "a microphone claims its share of a session" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let serving = moq.server_defaults(.Generate(["localhost"]))
+        serving.bind = .Some("127.0.0.1:0")
+        let server = moq.Server.listen(move serving)?
+        defer moq.Server.release(move server)
+        scope {
+            let accepting = fork { serve_one(server)? }
+            let claimed: Result<(), moq.Error> = try claim(server.local_addr())
+            accepting.join()?
+            claimed?
+        }
+    }
+}
+
+priv fn claim(addr: str) needs { moq.Native } fails { moq.Error } {
+    let config = moq.client_defaults()
+    config.bind = .Some("127.0.0.1:0")
+    config.tls.trust = .Insecure
+    let client = moq.Client.new(move config)?
+    defer moq.Client.release(move client)
+    let session = client.connect("https://$addr")?
+    defer moq.Session.release(move session)
+    let allocator = session.allocator()
+    defer moq.Allocator.release(move allocator)
+    let broadcast = moq.BroadcastProducer.new()?
+    defer moq.BroadcastProducer.release(move broadcast)
+    let listing = moq.media.CatalogProducer.new(broadcast)?
+    defer moq.media.CatalogProducer.release(move listing)
+    // Options let go unused leave the allocator open.
+    moq.audio.ProducerOptions { input: mono(), output: opus(), bandwidth: .Some(allocator.share()) }.release()
+    let producer = moq.audio.Producer.new(listing, moq.audio.ProducerOptions { input: mono(), output: opus(), bandwidth: .Some(allocator.share()) })?
+    defer moq.audio.Producer.release(move producer)
+    let .Some(reservation) = producer.reservation() else { fail moq.Error.Internal("no claim") }
+    defer moq.Reservation.release(move reservation)
+    producer.finish()?
+    // Finished, it claims nothing, whoever still holds the handle.
+    assert reservation.rate() == .None
+    assert !claims(producer)
+}
+
+test "an audio read this version cannot name is unknown" {
+    provide { moq.Native } {
+        let w = moq.internal.Writer.new()
+        w.put_bool(true)
+        w.put_len(4)
+        assert moq.internal.lift_optional_audio_read(w.finish()) == .Some(.Unknown)
+    }
+}
+
+test "samples cross the buffer bit for bit" {
+    provide { moq.Native } {
+        // Negative zero, the smallest subnormal, infinity, and a NaN with a payload among them.
+        let bits = [0x3f80_0000u32, 0xbf80_0001, 0x8000_0000, 1, 0x7f80_0000, 0x7fc0_1234, 0x3eaa_aaab]
+        let w = moq.internal.Writer.new()
+        for b in bits { w.put_f32(f32.from_bits(b)) }
+        let raw = moq.internal.Reader.new(w.finish())
+        // Big-endian, as the library reads them.
+        for b in bits { assert raw.get_u32() == b }
+        raw.finish()
+    }
+}

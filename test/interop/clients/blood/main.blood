@@ -1,0 +1,503 @@
+/// Cross-language interop client for the interop test, built against blood/moq in this workspace.
+///
+/// publish reads raw Annex-B H.264 from stdin (e.g. piped from ffmpeg) and feeds it to a
+/// streaming importer, which infers frame boundaries. Alongside it, a tone per channel
+/// (--tone) is encoded through libopus so the matrix exercises the FFI audio path, not only
+/// the video one. subscribe connects, waits for a catalog with video and audio, decodes
+/// --audio-ms of every audio rendition to --audio-out.<codec> for tone.py to judge, and exits 0
+/// once a non-empty video frame arrives too (exit 1 on timeout or no data).
+///
+///   ffmpeg ... -f h264 - | blood-interop publish --url http://localhost:4443 --broadcast b.hang --tone 440
+///   blood-interop subscribe --url http://localhost:4443 --broadcast b.hang --timeout 20 --audio-out /tmp/audio --audio-ms 600
+namespace interop
+
+/// How far a read may fall behind live before it skips. A gap fails the run, which a reader
+/// skipping behind live would cause itself: the matrix starts every subscriber at once, and a
+/// runtime starved by the others can fall a second behind. That is this reader's speed, not the
+/// delivery under test. A track's max-age caps it, so interop.sh's Rust publisher keeps its media
+/// at least this long.
+priv const MAX_DELAY: std.time.Duration = std.time.seconds(5)
+
+/// How long a finished publisher stays up for the late readers.
+priv const LINGER: std.time.Duration = std.time.seconds(10)
+
+priv const CLOSE_TIMEOUT: std.time.Duration = std.time.seconds(5)
+
+/// Synthetic audio: a 48 kHz tone per channel at 0.5 amplitude, encoded as Opus.
+priv const AUDIO_TRACK: str = "tone"
+priv const AUDIO_RATE: u32 = 48_000
+priv const AUDIO_AMPLITUDE: f64 = 0.5
+
+/// A non-default frame duration, and the shortest Opus offers. 20 ms would pass even if the
+/// duration were truncated to milliseconds somewhere.
+priv const AUDIO_FRAME: std.time.Duration = std.time.nanos(2_500_000)
+
+/// Written in 20 ms batches, so each write spans eight encoded Opus frames.
+priv const AUDIO_BATCH_SAMPLES: u64 = 960
+
+priv const F32_BYTES: u64 = 4
+
+priv const HEALTH_PAYLOAD: str = "session-alive"
+
+@derive(Copy, Eq, cli.Value)
+pub enum Role { Publish, Subscribe }
+
+@derive(cli.Command)
+@cli.Command(name: "blood-interop")
+pub struct Args {
+    @cli.Command(positional: true, help: "publish or subscribe")
+    role: Role
+    @cli.Command(help: "The relay to dial")
+    url: str
+    @cli.Command(help: "The broadcast's path")
+    broadcast: str
+    @cli.Command(help: "Seconds to connect, and for a subscriber to read", default: "20")
+    timeout: f64
+    @cli.Command(help: "Offer only this version")
+    version: Option<str>
+    @cli.Command(help: "Wait for the relay's grant and print it as an `auth granted` line")
+    grant: bool
+    @cli.Command(help: "publish: a tone in Hz per audio channel", delimiter: ",")
+    tone: Vec<f64>
+    @cli.Command(help: "publish: finish, linger, and read this FIFO before closing")
+    finish_ack: Option<str>
+    @cli.Command(help: "subscribe: the prefix of the decoded audio's files")
+    audio_out: Option<str>
+    @cli.Command(help: "subscribe: how much of each audio rendition to decode", default: "0")
+    audio_ms: u64
+    @cli.Command(help: "subscribe: check a finished broadcast to its end")
+    finish: bool
+    @cli.Command(help: "subscribe: how many video frames a finished broadcast holds", default: "10")
+    frames: u64
+}
+
+/// Why the run failed, for the log.
+pub struct Failed { message: str }
+
+/// When a run has to be done by.
+@derive(Copy)
+struct Deadline { at: u64 }
+
+priv fn Deadline.after(d: std.time.Duration) -> Deadline needs { std.sys.Clock } {
+    Deadline { at: std.sys.Clock.now() + d.ns.to_u64() }
+}
+
+/// The value of a call, or its failure named after the step it was.
+priv fn step<T: ?Discard>(what: str, move result: Result<T, moq.Error>) -> T needs { moq.Native } fails { Failed } {
+    match move result {
+        .Ok(value) => value,
+        .Err(e) => fail Failed { message: "$what: ${e.message()}" }
+    }
+}
+
+priv fn expire(waiting: std.tasks.CancelToken, left: std.time.Duration) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    std.tasks.sleep(left)?
+    waiting.cancel()
+}
+
+/// The value `f` waits for, unless the deadline cancels it first. `with_timeout` needs a value it
+/// can drop, and most of these are handles.
+priv fn until<T: ?Discard>(deadline: Deadline, what: str, f: () -> Result<T, moq.Error> from {}) -> T needs { moq.Native, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let now = std.sys.Clock.now()
+    let left = std.time.nanos(if deadline.at > now { deadline.at - now } else { 0 })
+    let result = scope {
+        let token = std.tasks.scope_token()
+        scope {
+            let timer = fork { expire(token, left)? }
+            let result = f()
+            timer.cancel()
+            result
+        }
+    }
+    match move result {
+        .Err(.Cancelled) => fail Failed { message: "$what: timed out" },
+        other => step(what, move other)?
+    }
+}
+
+priv fn print(line: str) needs { std.sys.Stdio } fails { Failed } {
+    std.sys.Stdio.write_out("$line\n") catch { _ => fail Failed { message: "writing to stdout" } }
+}
+
+priv fn seconds(s: f64) -> std.time.Duration { std.time.nanos((s * 1e9).to_u64()) }
+
+/// Whole microseconds, as tone.py reads them. Splitting off the seconds keeps the product in range.
+priv fn micros(at: moq.Timestamp) -> u64 {
+    // Decoded audio is timed, so its scale is always set.
+    let scale = at.scale ?? 1_000_000
+    at.value / scale * 1_000_000 + at.value % scale * 1_000_000 / scale
+}
+
+/// A JSON list of strings, the shape the Rust client logs its grant's patterns in.
+priv fn patterns(list: Vec<str>) -> str { "[${std.text.join([std.json.encode(one) for one in list], ", ")}]" }
+
+priv fn connect(args: Args, deadline: Deadline) -> moq.Session needs { moq.Native, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let config = moq.client_defaults()
+    config.implementation = .Some(moq.IMPLEMENTATION.clone())
+    config.tls.trust = .Insecure
+    if args.version is .Some(version) { config.versions = [version.clone()] }
+    // The finish case checks one session end to end, and leaving a WebSocket fallback that won a
+    // slow race would open a second one.
+    if args.finish || args.finish_ack.is_some() { config.websocket = .Disabled }
+    let client = step("client", try moq.Client.new(move config))?
+    defer moq.Client.release(move client)
+    until(deadline, "connect") { try client.connect(args.url) }?
+}
+
+/// Wait for the relay's grant and print it in the Rust client's `auth granted` shape.
+priv fn print_grant(session: moq.Session, deadline: Deadline) needs { moq.Native, std.sys.Host, std.tasks.Tasks } fails { Failed } {
+    let grants = session.grants()
+    defer moq.GrantConsumer.release(move grants)
+    let grant = grants.read()
+    while grant.is_none() {
+        grant = until(deadline, "grant") { try grants.changed() }?
+    }
+    if grant is .Some(g) {
+        std.sys.Stdio.eprintln("auth granted publish=${patterns(g.publish)} subscribe=${patterns(g.subscribe)}")
+    }
+}
+
+/// Feed the encoder a real-time tone per channel, interleaved, until the scope is cancelled.
+priv fn publish_tone(audio: moq.audio.Producer, tones: Vec<f64>) needs { moq.Native, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let started = std.sys.Clock.now()
+    let pcm = std.bytes.Bytes.with_capacity(AUDIO_BATCH_SAMPLES * tones.len() * F32_BYTES)
+    loop (phase: u64 = 0) {
+        pcm.clear()
+        for i in phase..phase + AUDIO_BATCH_SAMPLES {
+            for hz in tones {
+                let sample = AUDIO_AMPLITUDE * std.f64.sin(std.f64.TAU * hz * i.to_f64() / AUDIO_RATE.to_f64())
+                pcm.push_u32_le(std.f32.to_bits(sample.to_f32()))
+            }
+        }
+        let timestamp = moq.Timestamp { value: phase, scale: .Some(AUDIO_RATE.to_u64()) }
+        step("tone write", try audio.write(moq.audio.Frame { timestamp, data: pcm.view_of().to_vec() }))?
+        let next = phase + AUDIO_BATCH_SAMPLES
+        // Pace against the start, so encoding cost doesn't accumulate as drift.
+        let due = started + next * 1_000_000_000 / AUDIO_RATE.to_u64()
+        std.tasks.sleep(std.time.nanos(due.saturating_sub(std.sys.Clock.now()))) catch { std.tasks.Cancelled {} => return }
+        continue(next)
+    }
+}
+
+/// Feed stdin to the importer until it ends. A read returns what has arrived, so ffmpeg's
+/// real-time output is forwarded rather than batched into full chunks.
+priv fn publish_stdin(media: moq.media.TrackStreamProducer) needs { moq.Native, std.sys.Stdio } fails { Failed } {
+    let chunk = std.bytes.Bytes.new()
+    while !std.tasks.scope_cancelled() {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch { _ => fail Failed { message: "read stdin" } }
+        if n == 0 { return }
+        step("video write", try media.write(chunk.view_of()))?
+    }
+}
+
+/// Keep the finished broadcast up for its late readers, end it, then prove the session outlived it.
+priv fn finish(session: moq.Session, broadcast: moq.BroadcastProducer, args: Args, ack: str) needs { moq.Native, std.sys.Host } fails { Failed } {
+    print("finish ready linger_us=${LINGER.ns / 1000}")?
+    std.time.sleep(LINGER)
+    step("broadcast close", try broadcast.close())?
+    print("finish ended")?
+
+    let origin = session.publish()
+    defer moq.OriginProducer.release(move origin)
+    let route = step("health route", try origin.route("${args.broadcast}.health", moq.RouteOptions { hidden: true }))?
+    defer moq.Route.release(move route)
+    let health = route.broadcast()
+    defer moq.BroadcastProducer.release(move health)
+    let track = step("health track", try health.publish_track("live", .None))?
+    defer moq.TrackProducer.release(move track)
+    // The track is untimed, so its one frame carries its group key, 0.
+    let frame = moq.Frame { payload: std.bytes.of_str(HEALTH_PAYLOAD), timestamp: moq.Timestamp { value: 0, scale: .None } }
+    step("health write", try track.write_frame(frame))?
+    step("health finish", try track.finish())?
+    step("health announce", try route.announce())?
+
+    // Only teardown waits on the FIFO; the linger has already completed on its own clock.
+    if first_line(ack)? != "complete" || session.state().connects != 1 {
+        fail Failed { message: "finish acknowledgement or session continuity failed" }
+    }
+    step("health close", try health.close())?
+    print("finish acknowledged")?
+}
+
+/// The first line of the file at `path`, or nothing when it has none.
+priv fn first_line(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => fail Failed { message: "open $path" } }
+    let lines = std.io.FdLineReader.new(move fd, path, std.io.Options {})
+    defer std.io.FdLineReader.close_quiet(move lines)
+    (lines.next_line() ?? .None) ?? ""
+}
+
+priv fn publish(session: moq.Session, args: Args) needs { moq.Native, std.sys.Host, std.tasks.Tasks } fails { Failed } {
+    let origin = session.publish()
+    defer moq.OriginProducer.release(move origin)
+    // Holding the route keeps the broadcast announced. Hidden until the catalog is filled.
+    let route = step("route", try origin.route(args.broadcast, moq.RouteOptions { hidden: true }))?
+    defer moq.Route.release(move route)
+    let broadcast = route.broadcast()
+    defer moq.BroadcastProducer.release(move broadcast)
+    let catalog = step("catalog producer", try moq.media.CatalogProducer.new(broadcast))?
+    defer moq.media.CatalogProducer.release(move catalog)
+    let video = moq.media.VideoInit { format: moq.media.VideoFormat.h264(), data: [] }
+    let media = step("video stream producer", try moq.media.TrackStreamProducer.video(broadcast, .Named(.None), move video))?
+    defer moq.media.TrackStreamProducer.release(move media)
+    let options = moq.audio.ProducerOptions {
+        input: moq.audio.EncoderInput { format: moq.audio.SampleFormat.f32(), sample_rate: AUDIO_RATE, channels: args.tone.len().to_u32() }
+        output: moq.audio.EncoderOutput { codec: moq.audio.Codec.opus(), frame_duration: .Some(AUDIO_FRAME) }
+        track: .Some(AUDIO_TRACK.clone())
+    }
+    let audio = step("audio producer", try moq.audio.Producer.new(catalog, move options))?
+    defer moq.audio.Producer.release(move audio)
+    step("announce", try route.announce())?
+    print("publishing \"${args.broadcast}\" (Annex-B H.264 from stdin + a ${args.tone.len()}-channel tone) to ${args.url}")?
+
+    // Stdin ending cancels the tone, and joining it first means no write races a finished producer.
+    race {
+        publish_stdin(media)?,
+        publish_tone(audio, args.tone)?,
+    }
+    step("audio finish", try audio.finish())?
+    step("video finish", try media.finish())?
+    step("catalog finish", try catalog.finish())?
+    match args.finish_ack {
+        .Some(ack) => finish(session, broadcast, args, ack)?,
+        .None => step("broadcast close", try broadcast.close())?
+    }
+}
+
+/// Decode the first `--audio-ms` of the rendition to `--audio-out`.<codec>.{txt,pcm}, the layout
+/// tone.py reads. The codec is the catalog's up to its first `.` (`opus`, `mp4a`); two renditions
+/// of one codec fail rather than overwrite each other.
+priv fn decode_audio(consumer: moq.BroadcastConsumer, id: str, audio: moq.media.Audio, args: Args, deadline: Deadline) needs { moq.Native, std.sys.Host, std.tasks.Tasks } fails { Failed } {
+    let codec = audio.codec[0..audio.codec.find(".") ?? audio.codec.len()]
+    let out = "${args.audio_out ?? ""}.$codec"
+    if std.sys.Fs.exists("$out.txt") ?? true { fail Failed { message: "a second ${audio.codec} rendition" } }
+
+    // moq-audio waits on a missing group for its playout delay, measured from arrival timing at
+    // tens of ms, so a runtime starved longer than that skips a group that is only late. This
+    // reader checks delivery between implementations, not a real-time deadline: it holds a playout
+    // delay of the max delay, waiting on a hole for the same budget it grants a late group.
+    let output = moq.audio.DecoderOutput {
+        format: moq.audio.SampleFormat.f32()
+        delay: .Some(moq.Delay { min: .Some(MAX_DELAY), max: .Some(MAX_DELAY) })
+    }
+    let config = moq.audio.TrackConfig { id: id.clone(), rendition: audio.clone(), output }
+    let decoder = until(deadline, "audio consumer") { try moq.audio.Consumer.subscribe(consumer, config) }?
+    defer moq.audio.Consumer.release(move decoder)
+
+    let log = "${audio.sample_rate} ${audio.channel_count}\n"
+    let pcm = std.bytes.Bytes.new()
+    let decoded: u64 = 0
+    while decoded * 1000 < args.audio_ms * audio.sample_rate.to_u64() {
+        let read = until(deadline, "audio frame") { try decoder.next() }?
+        match read {
+            .Some(.Frame { frame }) => {
+                let samples = frame.data.len() / (F32_BYTES * audio.channel_count.to_u64())
+                log.push("${micros(frame.timestamp)} $samples\n")
+                pcm.push_bytes(frame.data)
+                decoded += samples
+            }
+            // moq-audio reports a hole it saw directly; tone.py checks the timestamps too.
+            .Some(.Gap { timestamp, duration }) => fail Failed {
+                message: "audio gap after $decoded samples, at ${micros(timestamp)}us for ${duration.ns / 1000}us"
+            },
+            .Some(.End { .. }) | .Some(.Unknown) | .None => fail Failed { message: "audio track ended early" }
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic("$out.pcm", pcm.view_of())?
+        std.sys.Fs.write_atomic("$out.txt", log)?
+    } catch {
+        std.sys.IoError { .. } => fail Failed { message: "writing the decoded audio" }
+    }
+}
+
+/// The broadcast at `path`, once it is announced.
+priv fn follow(origin: moq.OriginConsumer, path: str, what: str, deadline: Deadline) -> moq.BroadcastConsumer needs { moq.Native, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let following = step("$what follow", try origin.follow(path))?
+    defer moq.Following.release(move following)
+    match move until(deadline, "$what available", { => try following.available() })? {
+        .Some(broadcast) => broadcast,
+        .None => fail Failed { message: "$what: the first available() reported offline" }
+    }
+}
+
+/// The next catalog with video, and with audio unless `finish`. The catalog is a live track: a lazy
+/// publisher (e.g. the browser, which only encodes on demand) may announce a rendition in a later
+/// update rather than the first snapshot. A finished fixture has video only.
+priv fn playable(catalogs: moq.media.CatalogConsumer, finish: bool, deadline: Deadline) -> moq.media.Catalog needs { moq.Native, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    loop {
+        let next = until(deadline, "catalog") { try catalogs.next() }?
+        let .Some(catalog) = next else { fail Failed { message: "catalog stream ended without a video and an audio track" } }
+        if catalog.video.len() > 0 && (finish || catalog.audio.len() > 0) { return catalog }
+    }
+}
+
+/// Subscribe to the catalog's first video rendition.
+priv fn subscribe_video(consumer: moq.BroadcastConsumer, catalog: moq.media.Catalog, max: std.time.Duration, deadline: Deadline) -> moq.media.TrackConsumer needs { moq.Native, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let id = catalog.video.keys_view()[0]
+    let video = catalog.video.get(id) catch { NotFound {} => fail Failed { message: "no video" } }
+    let subscription = moq.subscription_defaults()
+    // A video reader that plays nothing out states no min, so a hole is waited for the max.
+    subscription.delay = moq.Delay { min: .None, max: .Some(max) }
+    let config = moq.media.TrackConfig { rendition: .Video { id: id.clone(), config: video }, subscription: .Some(subscription) }
+    until(deadline, "container consumer") { try moq.media.TrackConsumer.subscribe(consumer, config) }?
+}
+
+/// The next frame's size, or nothing at the track's end.
+priv fn next_frame(media: moq.media.TrackConsumer, deadline: Deadline) -> Option<u64> needs { moq.Native, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    loop {
+        let read = until(deadline, "next read") { try media.next() }?
+        match read {
+            .Some(.Frame { frame }) => return .Some(frame.payload.len()),
+            .Some(.Gap { .. }) => fail Failed { message: "media gap" },
+            // An encoder's end does not end the subscription.
+            .Some(.End { .. }) | .Some(.Unknown) => (),
+            .None => return .None
+        }
+    }
+}
+
+priv fn subscribe(session: moq.Session, args: Args, deadline: Deadline) needs { moq.Native, std.sys.Host, std.tasks.Tasks } fails { Failed } {
+    let origin = session.consume()
+    defer moq.OriginConsumer.release(move origin)
+    let consumer = follow(origin, args.broadcast, "broadcast", deadline)?
+    defer moq.BroadcastConsumer.release(move consumer)
+    let catalogs = until(deadline, "catalog consumer") { try moq.media.CatalogConsumer.subscribe(consumer, std.time.nanos(0)) }?
+    defer moq.media.CatalogConsumer.release(move catalogs)
+    let catalog = playable(catalogs, false, deadline)?
+    let media = subscribe_video(consumer, catalog, MAX_DELAY, deadline)?
+    defer moq.media.TrackConsumer.release(move media)
+
+    // Audio first: it has to arrive without a gap, and the video consumer keeps its first frame
+    // (or skips to a newer one) while this reads. One rendition at a time, each from its own
+    // subscription, so none waits unread behind another.
+    for id in catalog.audio.keys_view() {
+        if catalog.audio.get_view(id) is .Some(audio) { decode_audio(consumer, id, audio, args, deadline)? }
+    }
+
+    let total: u64 = 0
+    while total == 0 {
+        let .Some(size) = next_frame(media, deadline)? else { fail Failed { message: "no frame data received" } }
+        total += size
+    }
+    print("received $total bytes from \"${args.broadcast}\"")?
+}
+
+/// Check a broadcast that finished before it was read: every frame, the natural end of its media
+/// and catalog, its withdrawal, and that the session outlives it.
+priv fn subscribe_finished(session: moq.Session, args: Args) needs { moq.Native, std.sys.Host, std.tasks.Tasks } fails { Failed } {
+    print("finish reader ready")?
+    let stdin = std.io.StdinLineReader.new(std.io.Options {})
+    if ((stdin.next_line() ?? .None) ?? "") != "read" { fail Failed { message: "finish read phase was not released" } }
+    let deadline = Deadline.after(seconds(args.timeout))
+
+    let origin = session.consume()
+    defer moq.OriginConsumer.release(move origin)
+    let routes = step("finish announcements", try origin.announced(moq.AnnounceConfig {}))?
+    defer moq.AnnounceConsumer.release(move routes)
+    let consumer = follow(origin, args.broadcast, "broadcast", deadline)?
+    defer moq.BroadcastConsumer.release(move consumer)
+    let catalogs = until(deadline, "catalog consumer") { try moq.media.CatalogConsumer.subscribe(consumer, std.time.nanos(0)) }?
+    defer moq.media.CatalogConsumer.release(move catalogs)
+    let catalog = playable(catalogs, true, deadline)?
+    let media = subscribe_video(consumer, catalog, seconds(args.timeout), deadline)?
+    defer moq.media.TrackConsumer.release(move media)
+
+    let total: u64 = 0
+    let frames: u64 = 0
+    while next_frame(media, deadline)? is .Some(size) {
+        total += size
+        if size > 0 { frames += 1 }
+    }
+    print("received $total bytes from \"${args.broadcast}\"")?
+    if frames != args.frames { fail Failed { message: "$frames finished media frames, want ${args.frames}" } }
+    while (until(deadline, "catalog EOF") { try catalogs.next() }?).is_some() {}
+    while !withdrawn(routes, args.broadcast, deadline)? {}
+
+    check_health(origin, "${args.broadcast}.health", deadline)?
+    if session.state().connects != 1 { fail Failed { message: "session continuity" } }
+    print("finish clean frames=$frames catalog=eof announce=end health=ok")?
+}
+
+/// Whether the next announcement withdraws `path`.
+priv fn withdrawn(routes: moq.AnnounceConsumer, path: str, deadline: Deadline) -> bool needs { moq.Native, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    match move until(deadline, "announcement absent", { => try routes.next() })? {
+        .Some(event) => {
+            defer moq.AnnounceEvent.release(move event)
+            if event is .Absent { announce } { announce.prefix == path } else { false }
+        }
+        .None => fail Failed { message: "origin ended before broadcast withdrawal" }
+    }
+}
+
+/// Read the publisher's health broadcast to its end: one group of one frame.
+priv fn check_health(origin: moq.OriginConsumer, path: str, deadline: Deadline) needs { moq.Native, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let health = follow(origin, path, "health", deadline)?
+    defer moq.BroadcastConsumer.release(move health)
+    let track = until(deadline, "health subscribe") { try health.subscribe_track_ordered("live", .None) }?
+    defer moq.OrderedTrackConsumer.release(move track)
+    let frames = health_group(track, deadline)?
+    // Timestamps are not checked: lite-05/06 carry no media time.
+    if frames != .Some([HEALTH_PAYLOAD.clone()]) { fail Failed { message: "health payload" } }
+    if health_group(track, deadline)?.is_some() { fail Failed { message: "a second health group" } }
+}
+
+/// The payloads of the track's next group, or nothing at the track's end.
+priv fn health_group(track: moq.OrderedTrackConsumer, deadline: Deadline) -> Option<Vec<str>> needs { moq.Native, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    match move until(deadline, "health group", { => try track.next_group() })? {
+        .None => .None,
+        .Some(group) => {
+            defer moq.GroupConsumer.release(move group)
+            let payloads: Vec<str> = []
+            while until(deadline, "health frame", { => try group.read_frame() })? is .Some(frame) {
+                payloads.push(Vec.into_str_lossy(frame.payload))
+            }
+            .Some(payloads)
+        }
+    }
+}
+
+priv fn serve(session: moq.Session, args: Args, deadline: Deadline) needs { moq.Native, std.sys.Host, std.tasks.Tasks } fails { Failed } {
+    if args.grant { print_grant(session, deadline)? }
+    match args.role {
+        .Publish => publish(session, args)?,
+        .Subscribe if args.finish => subscribe_finished(session, args)?,
+        .Subscribe => subscribe(session, args, deadline)?
+    }
+}
+
+priv fn run(args: Args) needs { moq.Native, std.sys.Host, std.tasks.Tasks } fails { Failed } {
+    if args.role == .Publish && args.tone.is_empty() { fail Failed { message: "publish needs --tone" } }
+    if args.role == .Subscribe && !args.finish && (args.audio_out.is_none() || args.audio_ms == 0) {
+        fail Failed { message: "subscribe needs --audio-out and --audio-ms" }
+    }
+    // Warnings and errors from the Rust layer, such as a publication outside the grant.
+    step("log level", try moq.log_level("warn"))?
+
+    let deadline = Deadline.after(seconds(args.timeout))
+    let session = connect(args, deadline)?
+    defer moq.Session.release(move session)
+    let served = try serve(session, args, deadline)
+    // Even after a failure, so the relay sees a close rather than timing the connection out.
+    session.shutdown()
+    let closed = try until(Deadline.after(CLOSE_TIMEOUT), "session shutdown") { try session.closed() }
+    served?
+    closed?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, moq.Native } {
+        cli.run_as<Args>("", "") { args =>
+            try {
+                run(args)?
+                0
+            } catch {
+                Failed { message } => {
+                    std.sys.Stdio.eprintln("error: $message")
+                    1
+                }
+            }
+        }
+    }
+}

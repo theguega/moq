@@ -1,0 +1,35 @@
+namespace moq
+
+/// Names this package and its version, for `ClientConfig.implementation` and
+/// `ServerConfig.implementation`, which name only moq-ffi until you set them. Put your own name
+/// ahead of it: `"my-app/1.2 ${moq.IMPLEMENTATION}"`.
+pub const IMPLEMENTATION: str = "moq-blood/0.22.0"
+
+/// A session's own origins: publish to `Session.publish`, and read `Session.consume`.
+pub fn default_origins() -> moq.SessionOrigins { .Separate { publish: .None, consume: .None } }
+
+/// What a server listens with, apart from its certificate. Change what you need before
+/// `Server.listen`.
+pub fn server_defaults(move tls: moq.ServerTls) -> moq.ServerConfig {
+    moq.ServerConfig {
+        tls: move tls
+        quic: moq.QuicConfig { idle_timeout: .Default }
+        origins: moq.default_origins()
+    }
+}
+
+/// Use `origins` in place of the ones the config holds, which are released.
+pub fn ServerConfig.with_origins(move this: moq.ServerConfig, move origins: moq.SessionOrigins) -> moq.ServerConfig needs { moq.Native } {
+    let old = move this.origins
+    this.origins = move origins
+    old.release()
+    this
+}
+
+/// Use `origins` in place of the ones the config holds, which are released.
+pub fn ClientConfig.with_origins(move this: moq.ClientConfig, move origins: moq.SessionOrigins) -> moq.ClientConfig needs { moq.Native } {
+    let old = move this.origins
+    this.origins = move origins
+    old.release()
+    this
+}

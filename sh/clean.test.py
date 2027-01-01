@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("clean.sh").resolve()
-OUTPUTS = ("c/moq/build", "cpp/moq/build", ".tmp/harness", ".tmp/ffi-size", "js/net/dist")
+OUTPUTS = ("c/moq/build", "cpp/moq/build", "blood/moq/gen", ".tmp/harness", ".tmp/ffi-size", "js/net/dist")
 
 
 class Clean(unittest.TestCase):

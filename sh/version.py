@@ -54,6 +54,15 @@ WRAPPERS = {
     "go": ("moq", "go/wrapper/VERSION", r"^([^\n]+)$"),
     "c": ("moq", "c/moq/VERSION", r"^([^\n]+)$"),
     "cpp": ("moq", "cpp/moq/VERSION", r"^([^\n]+)$"),
+    "blood": ("moq", "blood/moq/VERSION", r"^([^\n]+)$"),
+}
+
+# Files that repeat a wrapper's version. sh/blood/manifest.py holds these to blood/moq/VERSION.
+VERSION_COPIES = {
+    "blood": (
+        ("blood/moq/package.blood", r'^    version: "([^"\n]+)"$'),
+        ("blood/moq/config.blood", r'"moq-blood/([^"\n]+)"'),
+    ),
 }
 
 
@@ -295,6 +304,8 @@ def bump(root, config, target):
         else:
             pattern = WRAPPERS[p.ecosystem][2]
         edits[p.path] = replace(text, pattern, f"{major}.{minor}" if p.ecosystem == "go" else target)
+        for path, pattern in VERSION_COPIES.get(p.ecosystem, ()):
+            edits[root / path] = replace((root / path).read_text(), pattern, target)
         if p.ecosystem in ("npm", "python"):
             if lock_version(root, p) != p.current:
                 raise ValueError(f"{p.name}: lockfile version differs from {p.current}")

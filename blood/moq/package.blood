@@ -1,0 +1,48 @@
+/// MoQ for Blood: publish and subscribe to live media and data over QUIC, and serve it.
+///
+/// A program depends on it with `allow_ffi: true` and provides `moq.Native` once, around
+/// everything that uses it. The native code is moq-ffi, the same library the Python, C, and C++
+/// packages wrap.
+Package {
+    name: "moq"
+    version: "0.22.0"
+    ffi: Ffi {
+        symbols: [
+            "uniffi_moq_ffi_*",
+            "ffi_moq_ffi_*",
+            "moq_ffi_shutdown",
+            "moq_blood_*",
+        ]
+        common: Link { c_sources: ["shim.c"], libs: ["moq_ffi"], lib_dirs: ["lib"] }
+        linux: Link {
+            libs: ["dl", "m", "pthread", "stdc++"]
+        }
+        macos: Link {
+            frameworks: [
+                "CoreFoundation",
+                "Security",
+                "CoreServices",
+                "Foundation",
+                "AVFoundation",
+                "CoreMedia",
+                "CoreVideo",
+                "VideoToolbox",
+                "ScreenCaptureKit",
+                "CoreGraphics",
+                "AudioToolbox",
+            ]
+            libs: ["c++"]
+        }
+        windows: Link {
+            libs: [
+                "ntdll",
+                "userenv",
+                "ws2_32",
+                "bcrypt",
+                "dbghelp",
+                "advapi32",
+                "legacy_stdio_definitions",
+            ]
+        }
+    }
+}

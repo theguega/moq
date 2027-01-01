@@ -88,7 +88,7 @@ NOTES_LEN=10 create
     exit 1
 }
 
-for component in moq-ffi libmoq moq-gst c cpp swift-ffi; do
+for component in moq-ffi libmoq moq-gst c cpp blood swift-ffi; do
     rm -f "$tmp/exists"
     NOTES_LEN=10 create "$component"
     grep -qx -- '--latest=false' "$tmp/args" || {

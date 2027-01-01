@@ -1,11 +1,11 @@
 ---
 title: Libraries
-description: MoQ libraries for Rust, TypeScript, Swift, Kotlin, Python, Go, C++, and C
+description: MoQ libraries for Rust, TypeScript, Swift, Kotlin, Python, Go, C++, Blood, and C
 ---
 
 # Libraries
 
-Two primary implementations (Rust and TypeScript) plus six native bindings wrapping the Rust core, all speaking the same wire protocol. A publisher in Python streams directly to a browser or Swift app.
+Two primary implementations (Rust and TypeScript) plus seven native bindings wrapping the Rust core, all speaking the same wire protocol. A publisher in Python streams directly to a browser or Swift app.
 
 | Language | Package | Best for |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ Two primary implementations (Rust and TypeScript) plus six native bindings wrapp
 | <img class="language-icon" src="/icons/languages/python.svg" alt="" /> [Python](/lib/py/) | `moq-rs` on PyPI | Scripts, ML pipelines, voice/video AI agents. |
 | [C++](/lib/cpp/) | `moq-cpp` via CMake or pkg-config | C++17/20 apps, game engines, plugins (no exceptions/RTTI required). |
 | <img class="language-icon" src="/icons/languages/c.svg" alt="" /> [C](/lib/c/) | `moq-c` (`c/moq`) and `libmoq` (0.22 maintenance) | Plain-C API for C and other FFIs (C++ should use `moq-cpp`). |
+| [Blood](/lib/blood/) | `moq` from a checkout (no release yet) | Blood apps and services (pre-alpha, tested on Linux x86_64 only). |
 | <img class="language-icon" src="/icons/languages/swift.svg" alt="" /> [Swift](/lib/swift/) | `Moq` via SwiftPM | iOS 16+, iPadOS, macOS 12.3+ (maintenance-only: bug fixes and compile compatibility). |
 | <img class="language-icon" src="/icons/languages/kotlin.svg" alt="" /> [Kotlin](/lib/kt/) | `dev.moq:moq` on maven.moq.dev | Android 8.0+ and desktop JVM (maintenance-only: bug fixes and compile compatibility). |
 | <img class="language-icon" src="/icons/languages/go.svg" alt="" /> [Go](/lib/go/) | `moq.dev/moq` | Go services and tooling (maintenance-only: bug fixes and compile compatibility). |
@@ -35,7 +36,7 @@ See [Examples](/setup/examples) for runnable code and [Layers](/lib/layers) for 
 
 ## What every binding can do
 
-Python, C++, generated C (`moq-c`), Swift, Kotlin, and Go wrap the same Rust core (`moq-ffi` via UniFFI), while `libmoq` exposes the older hand-written C ABI. Python, C++, and generated `moq-c` are actively developed alongside Rust and TypeScript; Go, Swift, Kotlin, and `libmoq` are maintenance-only (bug fixes and compile compatibility). Active bindings share one feature set and behavior:
+Python, C++, Blood, generated C (`moq-c`), Swift, Kotlin, and Go wrap the same Rust core (`moq-ffi` via UniFFI), while `libmoq` exposes the older hand-written C ABI. Python, C++, Blood, and generated `moq-c` are actively developed alongside Rust and TypeScript; Go, Swift, Kotlin, and `libmoq` are maintenance-only (bug fixes and compile compatibility). Active bindings share one feature set and behavior:
 
 - **Connect or serve**: dial relays with TLS/mTLS options and JWT tokens (`tokens` array rather than `?jwt=` in the URL), or accept incoming sessions with path-based admission.
 - **Automatic reconnect**: fails fast if the very first dial is refused (e.g., bad URL or auth) unless the relay is out of capacity (`TOO_MANY_REQUESTS`), then reconnects with backoff after any established session drops. In a browser, `@moq/net` also tries a failed first dial once more each time the page comes back online or into view, or when you call `Connection.retry()`.

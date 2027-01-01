@@ -84,7 +84,7 @@ repository level, unless what they read is private.
 
 A tag policy only helps if the tag itself is protected, so the `release tags`
 ruleset ([below](#bootstrapping-the-nix-cache)) also covers `moq-ffi-v*`,
-`moq-dart-v*`, `c-v*`, and `cpp-v*`. A `workflow_run` job that checks out the triggering commit
+`moq-dart-v*`, `c-v*`, `cpp-v*`, and `blood-v*`. A `workflow_run` job that checks out the triggering commit
 first requires its `head_branch` to be such a tag at that commit, since a
 branch can share a release's name.
 
@@ -306,7 +306,8 @@ done.
        "refs/tags/moq-relay-v*", "refs/tags/moq-cli-v*",
        "refs/tags/libmoq-v*", "refs/tags/moq-gst-v*",
        "refs/tags/moq-ffi-v*", "refs/tags/moq-dart-v*",
-       "refs/tags/c-v*", "refs/tags/cpp-v*"
+       "refs/tags/c-v*", "refs/tags/cpp-v*",
+       "refs/tags/blood-v*"
      ]}},
      "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}],
      "bypass_actors": [

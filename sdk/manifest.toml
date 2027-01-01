@@ -1,3 +1,10 @@
+[blood]
+check = "blood-check"
+fix = "blood-fix"
+doc-samples = "blood-check"
+stage = "blood-package"
+package = "blood-package"
+
 [c]
 check = "c-check"
 fix = "c-fix"

@@ -1,0 +1,2 @@
+/// The Blood packages in this repository. `just blood check` renders and stages what they need.
+Workspace { members: ["blood/moq", "blood/samples", "test/interop/clients/blood"], toolchain: "0.0.30" }

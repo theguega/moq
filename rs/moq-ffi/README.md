@@ -6,7 +6,7 @@
 
 UniFFI bindings for Media over QUIC (MoQ).
 
-This crate powers the native language bindings via [UniFFI](https://mozilla.github.io/uniffi-rs/): active wrappers for Python (`py/`), C++ (`cpp/moq/`), and generated C (`c/moq/`), plus maintenance-only wrappers for Swift (`swift/`), Kotlin (`kt/`), and Go (`go/`). All exported async methods must be called from an appropriate async context.
+This crate powers the native language bindings via [UniFFI](https://mozilla.github.io/uniffi-rs/): active wrappers for Python (`py/`), C++ (`cpp/moq/`), generated C (`c/moq/`), and Blood (`blood/moq/`), plus maintenance-only wrappers for Swift (`swift/`), Kotlin (`kt/`), and Go (`go/`). All exported async methods must be called from an appropriate async context.
 
 Optional Cargo features: `openh264` (software H.264 encode fallback) and `testing` (in-process test helpers).
 

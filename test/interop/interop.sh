@@ -5,7 +5,7 @@
 # public registry to catch packaging breakage), this builds every client from
 # the workspace source. It proves the code in the tree interoperates across
 # implementations before anything is published: a relay built from rs/moq-relay,
-# clients built from rs/moq-cli, py/, go/, kt/, swift/, cpp/moq, js/, and rs/libmoq, all
+# clients built from rs/moq-cli, py/, go/, kt/, swift/, cpp/moq, blood/moq, js/, and rs/libmoq, all
 # talking to each other. There's no apt/brew/npm/PyPI here, just
 # cargo/bun/uv/go/gradle/swiftc/cmake/cc.
 #
@@ -172,8 +172,8 @@ while [[ $# -gt 0 ]]; do
         # headroom; flags after it still override.
         --all)
             FULL_MATRIX=1
-            PUBLISHERS="rust,python,go,kt,swift,cpp,js"
-            SUBSCRIBERS="rust,python,go,kt,swift,cpp,js,js-native-node,js-native-bun,c,gst"
+            PUBLISHERS="rust,python,go,kt,swift,cpp,blood,js"
+            SUBSCRIBERS="rust,python,go,kt,swift,cpp,blood,js,js-native-node,js-native-bun,c,gst"
             TIMEOUT=30
             shift
             ;;
@@ -301,7 +301,7 @@ COMPAT=0
 prints_grant() {
     [[ "$COMPAT" -eq 0 && "$VERSION" == auto ]] || return 1
     case "$1" in
-        rust | python | go | kt | swift | cpp | js-native-node | js-native-bun) return 0 ;;
+        rust | python | go | kt | swift | cpp | blood | js-native-node | js-native-bun) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -311,7 +311,7 @@ prints_grant() {
 enforces_grant() {
     [[ "$COMPAT" -eq 0 && "$VERSION" == auto ]] || return 1
     case "$1" in
-        rust | python | go | kt | swift | cpp) return 0 ;;
+        rust | python | go | kt | swift | cpp | blood) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -350,7 +350,7 @@ client_flags() {
     FLAGS=()
     [[ -z "$version" ]] || FLAGS+=(--version "$version")
     case "$1" in
-        python | go | kt | swift | cpp) ! prints_grant "$1" || FLAGS+=(--grant) ;;
+        python | go | kt | swift | cpp | blood) ! prints_grant "$1" || FLAGS+=(--grant) ;;
     esac
 }
 
@@ -399,7 +399,7 @@ AUDIO_MS=600
 STEREO_TONE="440,660"
 publisher_tone() {
     case "$1" in
-        python | cpp) echo 440 ;;
+        python | cpp | blood) echo 440 ;;
         *) echo "$STEREO_TONE" ;;
     esac
 }
@@ -606,6 +606,7 @@ PY=""             # python interpreter with the workspace moq build (set in prep
 C_INTEROP=""      # compiled C client binary (set in prepare)
 GO_INTEROP=""     # compiled Go client binary (set in prepare)
 CPP_INTEROP=""    # compiled C++ client binary (set in prepare)
+BLOOD_INTEROP=""  # compiled Blood client binary (set in prepare)
 GST_PLUGIN_DIR="" # dir holding the built moq-gst plugin (set in prepare)
 BROKEN_LANGS=""   # clients whose source build failed
 
@@ -873,6 +874,31 @@ prepare_cpp() {
     CPP_INTEROP="$build/client/cpp-interop"
 }
 
+# Stage a copy of blood/moq, so rendering its bindings can't race another run or `just blood
+# check`, and build the client against it.
+prepare_blood() {
+    have blood || {
+        mark_broken blood "blood not found (see blood/moq/README.md)"
+        return
+    }
+    echo "building blood client (workspace blood/moq via uniffi-bindgen-blood)..."
+    local src="$HARNESS_RUN/blood-src"
+    BLOOD_INTEROP="$HARNESS_RUN/blood-interop"
+    if ! {
+        mkdir -p "$src"/{moq,interop} &&
+            echo 'Workspace { members: ["moq", "interop"] }' >"$src/workspace.blood" &&
+            cp "$WORKSPACE"/blood/moq/{*.blood,shim.c} "$src/moq/" &&
+            cp "$CLIENTS"/blood/*.blood "$src/interop/" &&
+            "$WORKSPACE/sh/blood/stage.sh" "$src/moq" &&
+            (cd "$src" && blood build interop.main -o "$BLOOD_INTEROP")
+    } >"$HARNESS_RUN/blood-build.log" 2>&1; then
+        mark_broken blood "blood build failed"
+        sed 's/^/        /' "$HARNESS_RUN/blood-build.log" >&2 || true
+    fi
+    # The binary stands alone, and CI uploads a failed run's directory.
+    rm -rf "${src:?}"
+}
+
 # Compile the C subscriber against libmoq (the C staticlib + cbindgen header), which
 # build_cargo built. cargo writes libmoq.a to the profile dir, and build.rs writes
 # moq.h into its OUT_DIR, which only cargo's JSON messages name.
@@ -984,6 +1010,7 @@ prepare_clients() {
     needs kt && prepare_kt
     needs swift && prepare_swift
     needs cpp && prepare_cpp
+    needs blood && prepare_blood
     needs_js && prepare_js
     needs c && prepare_c
     needs gst && prepare_gst
@@ -1210,6 +1237,7 @@ binding_client() {
         kt) BINDING=("$HARNESS_RUN/kt-src/interop/build/install/interop/bin/interop") ;;
         swift) BINDING=("$HARNESS_RUN/swift/interop") ;;
         cpp) BINDING=("$CPP_INTEROP") ;;
+        blood) BINDING=("$BLOOD_INTEROP") ;;
     esac
 }
 
@@ -1241,7 +1269,7 @@ run_publisher() {
                     --broadcast "$broadcast" import --max-age 1s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} "${INTEROP_PUB_ANNEXB:-h264}" || return "${PIPESTATUS[1]}"
             fi
             ;;
-        python | go | kt | swift | cpp)
+        python | go | kt | swift | cpp | blood)
             binding_client "$lang"
             ffmpeg_h264 | "${BINDING[@]}" publish --url "$url" --broadcast "$broadcast" --tone "$tone" ${FLAGS[@]+"${FLAGS[@]}"}
             ;;
@@ -1547,7 +1575,7 @@ PYCODE
             [[ -z "$audio_pid" ]] || wait "$audio_pid" || audio_status=$?
             [[ "${n:-0}" -ge 1 && "$audio_status" -eq 0 ]]
             ;;
-        python | go | kt | swift | cpp)
+        python | go | kt | swift | cpp | blood)
             binding_client "$lang"
             "${BINDING[@]}" subscribe --url "$url" --broadcast "$broadcast" --timeout "$TIMEOUT" ${FLAGS[@]+"${FLAGS[@]}"} ${audio[@]+"${audio[@]}"}
             ;;
@@ -1765,7 +1793,7 @@ run_finish_client() {
     if [[ "$role" == publish ]]; then args+=(--finish-ack "$ack"); else args+=(--finish --frames 10); fi
     case "$lang" in
         rust) timeout -k 3 "$limit" "$EXAMPLES/interop-finish" "${args[@]}" ;;
-        python | go | kt | swift | cpp)
+        python | go | kt | swift | cpp | blood)
             binding_client "$lang"
             if [[ "$role" == publish ]]; then args+=(--tone "$(publisher_tone "$lang")"); fi
             timeout -k 3 "$limit" "${BINDING[@]}" "${args[@]}"

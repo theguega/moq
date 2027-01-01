@@ -192,6 +192,11 @@ cpp action="default" *args:
 
 [no-cd]
 [positional-arguments]
+blood action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk blood-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
 go action="default" *args:
     action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk go-"$action" "$@"
 

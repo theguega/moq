@@ -1,0 +1,6 @@
+/// The Blood client of the interop matrix (test/interop/README.md).
+Package {
+    name: "interop"
+    entry: "interop.main"
+    deps: [Dep { name: "moq", allow_ffi: true }]
+}

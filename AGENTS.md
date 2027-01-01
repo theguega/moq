@@ -28,7 +28,7 @@ Start with [doc/setup/repository.md](doc/setup/repository.md), check [VISION.md]
 
 # Cross-Package Sync
 
-- Binding features update every active wrapper (`py/`, `cpp/`, `c/`); `go/`, `swift/`, `kt/`, and `rs/libmoq` are bug-fix and compile-compat only (`rs/moq-ffi/AGENTS.md`).
+- Binding features update every active wrapper (`py/`, `cpp/`, `c/`, `blood/`); `go/`, `swift/`, `kt/`, and `rs/libmoq` are bug-fix and compile-compat only (`rs/moq-ffi/AGENTS.md`).
 - Rust/JS counterparts (`rs/` + `js/`) and `drafts/` stay in sync, via single-source Rattle where graduated or paired edits otherwise. Wire, `moq-ffi`, or gateway changes run `just test interop --all` (`interop` alone is Rust-only).
 
 Contributors: Quest setup is in [CONTRIBUTING.md](CONTRIBUTING.md); without its hook, run `quest context` before work.

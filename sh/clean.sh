@@ -87,6 +87,9 @@ rm -rf kt/local.properties \
 rm -rf swift/.build swift/.swiftpm swift/Package.resolved \
     swift/Sources/MoqFFI/Generated.swift swift/MoqFFI.xcframework
 
+# Blood: the gitignored bindings, staged native library, and doc samples.
+rm -rf blood/moq/gen blood/moq/lib blood/samples/gen
+
 # Go: the gitignored bindings, native libs, and vendoring in go/.
 rm -rf go/ffi/moq/moq.go go/ffi/moq/moq.h go/ffi/go.sum \
     go/ffi/vendor go/wrapper/go.sum go/wrapper/vendor

@@ -1,0 +1,1282 @@
+namespace moq.media
+
+/// Something the test needs was not there.
+@derive(Copy)
+struct Missing {}
+
+priv fn some<T: ?Discard>(move found: Option<T>) -> T fails { Missing } {
+    let .Some(value) = move found else { fail Missing {} }
+    value
+}
+
+priv fn ms(value: u64) -> moq.Timestamp { moq.Timestamp { value, scale: .Some(1000) } }
+
+priv fn us(value: u64) -> moq.Timestamp { moq.Timestamp { value, scale: .Some(1_000_000) } }
+
+/// OpusHead (RFC 7845): version 1, stereo, no pre-skip, 48 kHz.
+priv fn opus_head() -> Vec<u8> { b"OpusHead\x01\x02\x00\x00\x80\xbb\x00\x00\x00\x00\x00" }
+
+priv fn named(name: str) -> moq.media.Target { .Named(.Some(name.clone())) }
+
+/// Every group a track still holds, oldest first, however late it is read.
+priv fn backlog() -> Option<moq.Subscription> { .Some(moq.Subscription { delay: moq.Delay { min: .None, max: .None } }) }
+
+/// An MP4 box.
+priv fn mp4(kind: str, body: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_u32_be((body.len() + 8).to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    out
+}
+
+/// A box of boxes.
+priv fn nest(kind: str, boxes: [Vec<u8>]) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    for b in boxes { body.push_bytes(b) }
+    mp4(kind, body)
+}
+
+/// `n` zeroed bytes, with `value` at `at` as a big-endian u32.
+priv fn field(n: u64, at: u64, value: u32) -> Vec<u8> {
+    let out = Vec.zeroed_u8(n)
+    out.put_u32_be(at, value)
+    out
+}
+
+/// A fragmented MP4 header for one stereo Opus track at 48 kHz.
+priv fn fmp4_init() -> Vec<u8> {
+    let entry = Vec.new<u8>()
+    entry.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x10\x00\x00\x00\x00\xbb\x80\x00\x00")
+    entry.push_bytes(mp4("dOps", b"\x00\x02\x00\x00\x00\x00\xbb\x80\x00\x00\x00"))
+    let samples = Vec.new<u8>()
+    samples.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01")
+    samples.push_bytes(mp4("Opus", entry))
+    let table = nest("stbl", [mp4("stsd", samples), mp4("stts", field(8, 4, 0)), mp4("stsc", field(8, 4, 0)), mp4("stsz", field(12, 8, 0)), mp4("stco", field(8, 4, 0))])
+    let source = Vec.new<u8>()
+    source.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01")
+    source.push_bytes(mp4("url ", b"\x00\x00\x00\x01"))
+    let info = nest("minf", [mp4("smhd", field(8, 4, 0)), nest("dinf", [mp4("dref", source)]), move table])
+    let handler = Vec.new<u8>()
+    handler.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00soun\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    let header = field(24, 12, 48_000)
+    header.put_u16_be(20, 0x55c4)
+    let media = nest("mdia", [mp4("mdhd", header), mp4("hdlr", handler), move info])
+    let track = field(84, 12, 1)
+    track.put_u32_be(0, 3)
+    let movie = field(100, 12, 1000)
+    movie.put_u32_be(96, 2)
+    let extends = field(24, 4, 1)
+    extends.put_u32_be(8, 1)
+    let out = mp4("ftyp", b"iso6\x00\x00\x00\x00iso6")
+    out.push_bytes(nest("moov", [mp4("mvhd", movie), nest("trak", [mp4("tkhd", track), move media]), nest("mvex", [mp4("trex", extends)])]))
+    out
+}
+
+/// One fragment holding one 20 ms Opus packet, decoded at `start` samples.
+priv fn fmp4_fragment(sequence: u32, start: u32, packet: [u8]) -> Vec<u8> {
+    let run = Vec.new<u8>()
+    // Data offset, sample duration, and sample size are present.
+    run.push_u32_be(0x301)
+    run.push_u32_be(1)
+    // moof: 8 + mfhd 16 + traf 8 + tfhd 16 + tfdt 16 + trun 28, then the mdat header.
+    run.push_u32_be(100)
+    run.push_u32_be(960)
+    run.push_u32_be(packet.len().to_u32())
+    let header = field(8, 4, 1)
+    header.put_u32_be(0, 0x20000)
+    let out = nest("moof", [mp4("mfhd", field(8, 4, sequence)), nest("traf", [mp4("tfhd", header), mp4("tfdt", field(8, 4, start)), mp4("trun", run)])])
+    assert out.len() == 92
+    out.push_bytes(mp4("mdat", packet))
+    out
+}
+
+/// Everything left on a track, as `payload@time` relative to the first frame, with its breaks.
+priv fn drain(reader: moq.media.TrackConsumer) -> Vec<str> needs { moq.Native } fails { moq.Error } {
+    let out: Vec<str> = []
+    let first: Option<u64> = .None
+    loop {
+        let .Some(read) = reader.next()? else { return out }
+        match read {
+            .Frame { frame } => {
+                let base = first ?? frame.timestamp.value
+                first = .Some(base)
+                out.push("${std.enc.hex_str(frame.payload)}@${frame.timestamp.value - base}/${frame.timestamp.scale ?? 0}${if frame.keyframe { " key" } else { "" }}")
+            }
+            .Gap { timestamp, duration } => out.push("gap@${timestamp.value} ${duration.ns}")
+            .End { end } => out.push("end@${end.value - (first ?? 0)}")
+            .Unknown => out.push("unknown")
+        }
+    }
+}
+
+priv fn catalog(source: moq.BroadcastConsumer) -> moq.media.Catalog needs { moq.Native } fails { moq.Error, Missing } {
+    let reader = moq.media.CatalogConsumer.subscribe(source, std.time.millis(0))?
+    defer moq.media.CatalogConsumer.release(move reader)
+    some(reader.next()?)?
+}
+
+
+priv const SPS: [u8; 25] = b"\x67\x64\x00\x1f\xac\x24\x84\x01\x40\x16\xec\x04\x40\x00\x00\x03\x00\x40\x00\x00\x0c\x23\xc6\x0c\x92"
+priv const PPS: [u8; 5] = b"\x68\xee\x32\xc8\xb0"
+/// The first bytes of an IDR slice, and of a slice predicted from it.
+priv const IDR: [u8; 4] = b"\x65\x88\x84\x21"
+priv const DELTA: [u8; 4] = b"\x41\xe0\x12\x34"
+
+/// The NAL units with their lengths ahead of them, as MP4 and FLV carry them.
+priv fn lengths(units: [[u8]]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for unit in units {
+        out.push_u32_be(unit.len().to_u32())
+        out.push_bytes(unit)
+    }
+    out
+}
+
+/// The NAL units with start codes, as a raw H.264 stream or a transport stream carries them.
+priv fn annexb(units: [[u8]]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for unit in units {
+        out.push_bytes(b"\x00\x00\x00\x01")
+        out.push_bytes(unit)
+    }
+    out
+}
+
+/// An avcC record for a 1280x720 High profile stream.
+priv fn avcc() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes(b"\x01\x64\x00\x1f\xff\xe1")
+    out.push_u16_be(SPS.len().to_u16())
+    out.push_bytes(SPS)
+    out.push(1)
+    out.push_u16_be(PPS.len().to_u16())
+    out.push_bytes(PPS)
+    out
+}
+
+priv fn flv_tag(mut out: Vec<u8>, kind: u8, at: u32, head: [u8], body: [u8]) {
+    let size = (head.len() + body.len()).to_u32()
+    out.push_u32_be((kind.to_u32() << 24) | size)
+    out.push_u32_be(at << 8)
+    out.push_bytes(b"\x00\x00\x00")
+    out.push_bytes(head)
+    out.push_bytes(body)
+    out.push_u32_be(size + 11)
+}
+
+/// An FLV of an H.264 keyframe and a frame after it, 33 ms apart.
+priv fn flv() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes(b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00")
+    flv_tag(mut out, 9, 0, b"\x17\x00\x00\x00\x00", avcc())
+    flv_tag(mut out, 9, 0, b"\x17\x01\x00\x00\x00", lengths([IDR]))
+    flv_tag(mut out, 9, 33, b"\x27\x01\x00\x00\x00", lengths([DELTA]))
+    out
+}
+
+/// An EBML element shorter than 127 bytes.
+priv fn ebml(id: [u8], body: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes(id)
+    assert body.len() < 127
+    out.push(0x80 | body.len().to_u8())
+    out.push_bytes(body)
+    out
+}
+
+/// A live WebM of two 20 ms Opus packets.
+priv fn webm() -> Vec<u8> {
+    let track = Vec.new<u8>()
+    // Track 1, audio, Opus, its OpusHead, and 48 kHz stereo.
+    track.push_bytes(ebml(b"\xd7", b"\x01"))
+    track.push_bytes(ebml(b"\x83", b"\x02"))
+    track.push_bytes(ebml(b"\x86", b"A_OPUS"))
+    track.push_bytes(ebml(b"\x63\xa2", opus_head()))
+    let audio = ebml(b"\xb5", b"\x47\x3b\x80\x00")
+    audio.push_bytes(ebml(b"\x9f", b"\x02"))
+    track.push_bytes(ebml(b"\xe1", audio))
+    let out = ebml(b"\x1a\x45\xdf\xa3", ebml(b"\x42\x82", b"webm"))
+    // A Segment of unknown size, as a live one is.
+    out.push_bytes(b"\x18\x53\x80\x67\x01\xff\xff\xff\xff\xff\xff\xff")
+    out.push_bytes(ebml(b"\x16\x54\xae\x6b", ebml(b"\xae", track)))
+    let cluster = ebml(b"\xe7", b"\x00")
+    cluster.push_bytes(ebml(b"\xa3", b"\x81\x00\x00\x80\x08\x00\x01"))
+    cluster.push_bytes(ebml(b"\xa3", b"\x81\x00\x14\x80\x08\x00\x02"))
+    out.push_bytes(ebml(b"\x1f\x43\xb6\x75", cluster))
+    out
+}
+
+/// One transport packet, stuffed to 188 bytes.
+priv fn ts_packet(mut out: Vec<u8>, pid: u32, counter: u32, body: [u8]) {
+    let stuffing = 184 - body.len()
+    assert stuffing >= 2
+    out.push_u32_be(0x47400030 | (pid << 8) | counter)
+    out.push((stuffing - 1).to_u8())
+    out.push(0)
+    for _ in 2..stuffing { out.push(0xff) }
+    out.push_bytes(body)
+}
+
+/// A program table section, with the pointer before it and the CRC after.
+priv fn section(table: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0, table]
+    out.push_u16_be(0xb000 | (body.len() + 9).to_u16())
+    out.push_bytes(b"\x00\x01\xc1\x00\x00")
+    out.push_bytes(body)
+    let crc: u32 = 0xffff_ffff
+    for byte in out[1..] {
+        crc ^= byte.to_u32() << 24
+        for _ in 0..8 { crc = if crc >> 31 == 1 { ((crc & 0x7fff_ffff) << 1) ^ 0x04c1_1db7 } else { crc << 1 } }
+    }
+    out.push_u32_be(crc)
+    out
+}
+
+/// A transport stream of an H.264 keyframe and a frame after it, 40 ms apart.
+priv fn ts() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    ts_packet(mut out, 0, 0, section(0, b"\x00\x01\xe1\x00"))
+    ts_packet(mut out, 0x100, 0, section(2, b"\xe1\x01\xf0\x00\x1b\xe1\x01\xf0\x00"))
+    // PTS 90000 and 93600.
+    let key = b"\x00\x00\x01\xe0\x00\x00\x80\x80\x05\x21\x00\x05\xbf\x21".to_vec()
+    key.push_bytes(annexb([b"\x09\xf0", SPS, PPS, IDR]))
+    ts_packet(mut out, 0x101, 0, key)
+    let delta = b"\x00\x00\x01\xe0\x00\x00\x80\x80\x05\x21\x00\x05\xdb\x41".to_vec()
+    delta.push_bytes(annexb([b"\x09\xf0", DELTA]))
+    ts_packet(mut out, 0x101, 1, delta)
+    out
+}
+
+
+priv fn opus(container: moq.media.Container) -> moq.media.Audio {
+    moq.media.Audio { codec: "opus", description: .None, sample_rate: 48_000, channel_count: 2, bitrate: .None, container: container.clone() }
+}
+
+priv fn audio_rendition(container: moq.media.Container) -> moq.media.Rendition { .Audio { id: "media", config: opus(container) } }
+
+priv fn video_rendition(container: moq.media.Container) -> moq.media.Rendition {
+    .Video {
+        id: "media"
+        config: moq.media.Video { codec: "vp8", description: .None, coded: .None, display_aspect: .None, bitrate: .None, framerate: .None, container: container.clone() }
+    }
+}
+
+/// A legacy container frame: its time in microseconds as a 4-byte varint, then the payload.
+priv fn legacy(at: u64, payload: [u8]) -> Vec<u8> {
+    assert at < 1 << 30
+    let out = Vec.new<u8>()
+    out.push_u32_be((at | 0x8000_0000).to_u32())
+    out.push_bytes(payload)
+    out
+}
+
+/// What is left of a media group.
+priv fn frames(group: moq.media.GroupConsumer) -> Vec<moq.media.Frame> needs { moq.Native } fails { moq.Error } {
+    let out: Vec<moq.media.Frame> = []
+    loop {
+        let .Some(frame) = group.next()? else { return out }
+        out.push(frame)
+    }
+}
+
+/// The error `made` holds. A handle made after all is released.
+priv fn refused<T: ?Discard>(move made: Result<T, moq.Error>, release: (move T) -> ()) -> Option<moq.Error> {
+    match move made {
+        .Ok(handle) => {
+            release(move handle)
+            .None
+        }
+        .Err(error) => .Some(error)
+    }
+}
+
+/// Wait until some subscriber wants the track, or none does.
+priv fn until_wanted(demand: moq.TrackDemand, wanted: bool) needs { moq.Native } fails { moq.Error } {
+    while demand.wanted_changed()? != wanted {}
+}
+
+priv fn opus_track(broadcast: moq.BroadcastProducer, move target: moq.media.Target) -> moq.media.TrackProducer needs { moq.Native } fails { moq.Error } {
+    moq.media.TrackProducer.audio(broadcast, move target, moq.media.AudioInit { format: moq.media.AudioFormat.opus(), data: opus_head() })?
+}
+
+priv fn h264_track(broadcast: moq.BroadcastProducer, name: str) -> moq.media.TrackProducer needs { moq.Native } fails { moq.Error } {
+    moq.media.TrackProducer.video(broadcast, named(name), moq.media.VideoInit { format: moq.media.VideoFormat.h264(), data: [] })?
+}
+
+priv fn keyframe() -> Vec<u8> { annexb([SPS, PPS, IDR]) }
+
+/// Where a listed video starts and ends, or `.None` once it left the catalog.
+priv fn window(source: moq.BroadcastConsumer, name: str) -> Option<(Option<u64>, Option<u64>)> needs { moq.Native } fails { moq.Error, Missing } {
+    let found = catalog(source)?
+    let .Some(video) = found.video.get_view(name) else { return .None }
+    .Some((video.start, video.end))
+}
+
+test "formats have names and compare by value" {
+    provide { moq.Native } {
+        let audio = [moq.media.AudioFormat.aac(), moq.media.AudioFormat.flac(), moq.media.AudioFormat.mp3(), moq.media.AudioFormat.opus()]
+        let audio_names = ["aac", "flac", "mp3", "opus"]
+        let containers = [moq.media.ContainerFormat.flv(), moq.media.ContainerFormat.fmp4(), moq.media.ContainerFormat.mkv(), moq.media.ContainerFormat.ts()]
+        let container_names = ["flv", "fmp4", "mkv", "ts"]
+        let video = [
+            moq.media.VideoFormat.av01(),
+            moq.media.VideoFormat.avc1(),
+            moq.media.VideoFormat.h264(),
+            moq.media.VideoFormat.h265(),
+            moq.media.VideoFormat.hvc1(),
+            moq.media.VideoFormat.vp8(),
+            moq.media.VideoFormat.vp9(),
+        ]
+        let video_names = ["av01", "avc1", "h264", "h265", "hvc1", "vp8", "vp9"]
+        for i in 0..audio.len() {
+            assert audio[i].name() == audio_names[i]
+            assert "${audio[i]}" == "AudioFormat.${audio_names[i]}"
+            for j in 0..audio.len() { assert (audio[i] == audio[j]) == (i == j) }
+        }
+        for i in 0..containers.len() {
+            assert containers[i].name() == container_names[i]
+            assert "${containers[i]}" == "ContainerFormat.${container_names[i]}"
+            for j in 0..containers.len() { assert (containers[i] == containers[j]) == (i == j) }
+        }
+        let by_format: Map<moq.media.VideoFormat, str> = Map.new()
+        for i in 0..video.len() {
+            assert video[i].name() == video_names[i]
+            assert "${video[i]}" == "VideoFormat.${video_names[i]}"
+            for j in 0..video.len() { assert (video[i] == video[j]) == (i == j) }
+            by_format.insert(video[i], video[i].name())
+        }
+        assert by_format.len() == 7
+        assert by_format.get(moq.media.VideoFormat.vp8())? == "vp8"
+    }
+}
+
+@timeout(ms: 60_000)
+test "the catalog lists what each track was given" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let hint = moq.media.VideoHint {
+            coded: .Some(moq.media.Dimensions { width: 1920, height: 1080 })
+            display_aspect: .Some(moq.media.Dimensions { width: 16, height: 9 })
+            bitrate: .Some(6_000_000_000)
+            framerate: .Some(29.97)
+            optimize_for_latency: .Some(true)
+        }
+        let full = moq.media.TrackProducer.video(broadcast, named("full"), moq.media.VideoInit { format: moq.media.VideoFormat.vp8(), data: [], label: .Some("Großer Kanal 🎥"), hint: .Some(hint) })?
+        defer moq.media.TrackProducer.release(move full)
+        let avc1 = moq.media.TrackProducer.video(broadcast, named("avc1"), moq.media.VideoInit { format: moq.media.VideoFormat.avc1(), data: avcc() })?
+        defer moq.media.TrackProducer.release(move avc1)
+        // Its first keyframe says whether the parameter sets ride in band too.
+        avc1.write_frame(moq.Frame { payload: lengths([IDR]), timestamp: ms(0) })?
+        let audio = moq.media.TrackProducer.audio(broadcast, named("mic"), moq.media.AudioInit { format: moq.media.AudioFormat.opus(), data: opus_head(), label: .Some("") })?
+        defer moq.media.TrackProducer.release(move audio)
+        // AAC-LC, 44.1 kHz, mono.
+        let aac = moq.media.TrackProducer.audio(broadcast, named("aac"), moq.media.AudioInit { format: moq.media.AudioFormat.aac(), data: b"\x12\x08" })?
+        defer moq.media.TrackProducer.release(move aac)
+
+        let found = catalog(source)?
+        assert found.video.len() == 2 && found.audio.len() == 2
+        assert found.video.get("full")? == moq.media.Video {
+            label: .Some("Großer Kanal 🎥")
+            codec: "vp8"
+            description: .None
+            coded: .Some(moq.media.Dimensions { width: 1920, height: 1080 })
+            display_aspect: .Some(moq.media.Dimensions { width: 16, height: 9 })
+            bitrate: .Some(6_000_000_000)
+            framerate: .Some(29.97)
+            container: .Legacy
+        }
+        let listed = found.video.get("avc1")?
+        assert listed.codec == "avc1.64001f"
+        assert listed.description == .Some(avcc())
+        assert listed.coded == .Some(moq.media.Dimensions { width: 1280, height: 720 })
+        assert listed.label == .None && listed.display_aspect == .None && listed.bitrate == .None
+        assert found.audio.get("mic")? == moq.media.Audio {
+            label: .Some("")
+            codec: "opus"
+            description: .Some(opus_head())
+            sample_rate: 48_000
+            channel_count: 2
+            bitrate: .None
+            container: .Legacy
+            warmup: .Some(std.time.millis(80))
+        }
+        let mono = found.audio.get("aac")?
+        assert mono.codec == "mp4a.40.2"
+        assert mono.description == .Some(b"\x12\x08")
+        assert mono.sample_rate == 44_100 && mono.channel_count == 1
+        assert found.display == .None && found.rotation == .None && found.flip == .None
+        assert found.sections.len() == 0
+        assert found.timestamp.scale == .Some(1000)
+    }
+}
+
+@timeout(ms: 60_000)
+test "video properties are set and cleared" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        // The properties ride the video section, which needs a rendition.
+        let video = h264_track(broadcast, "hd")?
+        defer moq.media.TrackProducer.release(move video)
+        video.write_frame(moq.Frame { payload: keyframe(), timestamp: ms(0) })?
+        let producer = moq.media.CatalogProducer.new(broadcast)?
+        defer moq.media.CatalogProducer.release(move producer)
+
+        producer.set_video_properties(moq.media.VideoProperties { display: .Some(moq.media.Dimensions { width: 720, height: 1280 }), rotation: .Some(-90.0), flip: .Some(true) })?
+        let set = catalog(source)?
+        assert set.display == .Some(moq.media.Dimensions { width: 720, height: 1280 })
+        assert set.rotation == .Some(270.0)
+        assert set.flip == .Some(true)
+
+        producer.set_video_properties(moq.media.VideoProperties { rotation: .Some(89.5), flip: .Some(false) })?
+        let partial = catalog(source)?
+        assert partial.display == .None && partial.rotation == .Some(90.0) && partial.flip == .Some(false)
+
+        producer.set_video_properties(moq.media.VideoProperties {})?
+        let cleared = catalog(source)?
+        assert cleared.display == .None && cleared.rotation == .None && cleared.flip == .None
+
+        assert (try producer.set_video_properties(moq.media.VideoProperties { rotation: .Some(std.f64.NAN) })) is .Err(_)
+    }
+}
+
+@timeout(ms: 60_000)
+test "application sections round trip and standard ones are kept apart" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let track = broadcast.publish_track("status", .Some(moq.TrackInfo { max_age: .None, timescale: .Some(1000) }))?
+        defer moq.TrackProducer.release(move track)
+        let status = moq.json.SnapshotProducer.new(broadcast, track, moq.json.SnapshotConfig {})?
+        defer moq.json.SnapshotProducer.release(move status)
+        let producer = moq.media.CatalogProducer.new(broadcast)?
+        defer moq.media.CatalogProducer.release(move producer)
+        producer.set_section("app", "{\"título\":\"日本語 🎈\",\"id\":42}")?
+        producer.set_section("flag", "true")?
+        producer.set_section("gone", "1")?
+        producer.remove_section("gone")?
+        producer.remove_section("never there")?
+
+        let found = catalog(source)?
+        assert found.sections.len() == 2
+        assert found.sections.get("app")? == "{\"título\":\"日本語 🎈\",\"id\":42}"
+        assert found.sections.get("flag")? == "true"
+        assert found.standard_sections.get("json")? == "{\"tracks\":{\"status\":{\"mode\":\"snapshot\"}}}"
+        assert found.standard_sections.get("sync")?.contains("\"clock\"")
+
+        for reserved in ["video", "json", "sync"] { assert (try producer.set_section(reserved, "{}")) is .Err(_) }
+        assert (try producer.set_section("app", "{")) is .Err(moq.Error.Json { .. })
+        assert catalog(source)?.sections == found.sections
+
+        // What one broadcast lists, another can.
+        let copy = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move copy)
+        let writer = moq.media.CatalogProducer.new(copy)?
+        defer moq.media.CatalogProducer.release(move writer)
+        for name in found.sections.keys_view() { writer.set_section(name, found.sections.get(name)?)? }
+        let copied = copy.consume()?
+        defer moq.BroadcastConsumer.release(move copied)
+        assert catalog(copied)?.sections == found.sections
+    }
+}
+
+@timeout(ms: 60_000)
+test "a catalog reader that holds updates reads each one" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let producer = moq.media.CatalogProducer.new(broadcast)?
+        defer moq.media.CatalogProducer.release(move producer)
+        for value in ["1", "2"] { producer.set_section("app", value)? }
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        for (delay, expected) in [(std.time.millis(0), "2"), (std.time.seconds(60), "1 2")] {
+            let reader = moq.media.CatalogConsumer.subscribe(source, delay)?
+            defer moq.media.CatalogConsumer.release(move reader)
+            let seen: Vec<str> = []
+            let last: Option<u64> = .None
+            while seen.len() == 0 || seen[seen.len() - 1] != "2" {
+                let update = some(reader.next()?)?
+                if last is .Some(before) { assert update.timestamp.value > before }
+                last = .Some(update.timestamp.value)
+                // The broadcast's first catalog comes before any section.
+                if update.sections.get_view("app") is .Some(value) { seen.push(value.to_owned()) }
+            }
+            assert std.text.join(seen, " ") == expected
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a catalog reader follows new tracks until the catalog ends" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let first = opus_track(broadcast, .Named(.None))?
+        defer moq.media.TrackProducer.release(move first)
+        let reader = moq.media.CatalogConsumer.subscribe(source, std.time.millis(0))?
+        defer moq.media.CatalogConsumer.release(move reader)
+        assert some(reader.next()?)?.audio.len() == 1
+        let second = opus_track(broadcast, .Named(.None))?
+        defer moq.media.TrackProducer.release(move second)
+        assert some(reader.next()?)?.audio.len() == 2
+
+        let cancelled = moq.media.CatalogConsumer.subscribe(source, std.time.millis(0))?
+        defer moq.media.CatalogConsumer.release(move cancelled)
+        cancelled.cancel()
+        assert (try cancelled.next()) == .Err(.Cancelled)
+
+        let producer = moq.media.CatalogProducer.new(broadcast)?
+        defer moq.media.CatalogProducer.release(move producer)
+        let before = producer.now()?
+        assert before.scale is .Some(_)
+        assert producer.now()?.value >= before.value
+        first.close()
+        second.close()
+        producer.finish()?
+        // Past whatever the closed tracks changed.
+        while reader.next()? is .Some(_) {}
+        broadcast.close()?
+        assert (try producer.now()) == .Err(.Closed)
+        assert (try producer.remove_section("app")) == .Err(.Closed)
+        assert refused(try moq.media.CatalogProducer.new(broadcast)) { move p => p.release() } == .Some(moq.Error.Closed)
+    }
+}
+
+@timeout(ms: 60_000)
+test "audio frames arrive as written" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let media = opus_track(broadcast, named("mic"))?
+        defer moq.media.TrackProducer.release(move media)
+        let listed = catalog(source)?.audio.get("mic")?
+        let reader = moq.media.TrackConsumer.subscribe(source, moq.media.TrackConfig { rendition: .Audio { id: "mic", config: listed }, subscription: backlog() })?
+        defer moq.media.TrackConsumer.release(move reader)
+
+        // 20 ms packets: a code 0 TOC and nothing, a byte, and megabytes after it.
+        let large = Vec.zeroed_u8(3_000_001)
+        for i in 0..large.len() { large[i] = ((i * 31) % 251).to_u8() }
+        large[0] = 0x08
+        let packets: Vec<Vec<u8>> = [[0x08], [0x08, 0xff], move large]
+        for i in 0..packets.len() {
+            let at = us(1_000_000 + i * 20_000)
+            media.write_frame(moq.Frame { payload: packets[i].clone(), timestamp: at })?
+            let .Frame { frame } = some(reader.next()?)? else {
+                assert false
+                return
+            }
+            assert frame.timestamp == at
+            assert frame.payload == packets[i]
+            assert frame.keyframe == (i == 0)
+        }
+        assert (try media.write_frame(moq.Frame { payload: [0x08], timestamp: moq.Timestamp { value: 0, scale: .None } })) is .Err(moq.Error.Invalid { .. })
+        assert (try media.set_enabled(false)) is .Err(moq.Error.Codec { .. })
+
+        media.finish()?
+        // An Opus packet states its duration, so the end is known.
+        assert reader.next()? == .None
+        assert (try media.write_frame(moq.Frame { payload: [0x08], timestamp: us(2_000_000) })) == .Err(.Closed)
+        assert (try media.finish()) == .Err(.Closed)
+        assert (try media.cut()) == .Err(.Closed)
+        assert (try media.discontinuity()) == .Err(.Closed)
+        let ended = catalog(source)?.audio.get("mic")?
+        assert (ended.end ?? 0) - (ended.start ?? 0) == 60
+        reader.cancel()
+        assert (try reader.next()) == .Err(.Cancelled)
+    }
+}
+
+@timeout(ms: 60_000)
+test "a cut and a discontinuity break an audio track" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let media = opus_track(broadcast, named("mic"))?
+        defer moq.media.TrackProducer.release(move media)
+        let reader = moq.media.TrackConsumer.subscribe(source, moq.media.TrackConfig { rendition: .Audio { id: "mic", config: opus(.Legacy) }, subscription: backlog() })?
+        defer moq.media.TrackConsumer.release(move reader)
+        media.write_frame(moq.Frame { payload: b"\x08\x01", timestamp: ms(0) })?
+        media.write_frame(moq.Frame { payload: b"\x08\x02", timestamp: ms(20) })?
+        media.cut(.Some(ms(40)))?
+        media.write_frame(moq.Frame { payload: b"\x08\x03", timestamp: ms(40) })?
+        media.discontinuity()?
+        media.write_frame(moq.Frame { payload: b"\x08\x04", timestamp: ms(100) })?
+        media.finish()?
+        assert drain(reader)? == ["0801@0/1000000 key", "0802@20000/1000000", "0803@40000/1000000 key", "end@59999", "0804@100000/1000000 key"]
+    }
+}
+
+@timeout(ms: 60_000)
+test "audio needs the init bytes of its codec" {
+    provide { moq.Native } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        for format in [moq.media.AudioFormat.aac(), moq.media.AudioFormat.flac(), moq.media.AudioFormat.opus()] {
+            for bad in [Vec.new<u8>(), b"\xff".to_vec()] {
+                let error = refused(try moq.media.TrackProducer.audio(broadcast, named("mic"), moq.media.AudioInit { format, data: bad.clone() })) { move p => p.release() }
+                assert error is .Some(moq.Error.Codec { .. })
+            }
+        }
+        // A refusal leaves the name free, and only a track holds it.
+        let held = opus_track(broadcast, named("mic"))?
+        assert refused(try opus_track(broadcast, named("mic"))) { move p => p.release() } == .Some(moq.Error.Duplicate)
+        held.close()
+        held.close()
+        assert (try held.write_frame(moq.Frame { payload: [0x08], timestamp: ms(0) })) == .Err(.Closed)
+        assert refused(try held.demand()) { move d => d.release() } == .Some(moq.Error.Closed)
+        held.release()
+        let again = opus_track(broadcast, named("mic"))?
+        again.release()
+    }
+}
+
+@timeout(ms: 60_000)
+test "a video track ends where its producer says" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+
+        let known = h264_track(broadcast, "known")?
+        defer moq.media.TrackProducer.release(move known)
+        let demand = known.demand()?
+        defer moq.TrackDemand.release(move demand)
+        known.write_frame(moq.Frame { payload: keyframe(), timestamp: ms(0) })?
+        known.finish(.Some(ms(40)))?
+        assert window(source, "known")? == .Some((.Some(0), .Some(40)))
+        assert (try known.finish(.Some(ms(40)))) == .Err(.Closed)
+
+        // A cut past the last frame names the end too.
+        let cut = h264_track(broadcast, "cut")?
+        defer moq.media.TrackProducer.release(move cut)
+        cut.write_frame(moq.Frame { payload: keyframe(), timestamp: ms(0) })?
+        cut.cut(.Some(ms(40)))?
+        cut.finish()?
+        assert window(source, "cut")? == .Some((.Some(0), .Some(40)))
+
+        let unknown = h264_track(broadcast, "unknown")?
+        defer moq.media.TrackProducer.release(move unknown)
+        unknown.write_frame(moq.Frame { payload: keyframe(), timestamp: ms(0) })?
+        unknown.finish()?
+        let .Some((_, end)) = window(source, "unknown")? else {
+            assert false
+            return
+        }
+        assert end == .None
+
+        // An end without a scale leaves the track open; one its last frame reaches drops it.
+        let early = h264_track(broadcast, "early")?
+        defer moq.media.TrackProducer.release(move early)
+        early.write_frame(moq.Frame { payload: keyframe(), timestamp: ms(40) })?
+        assert (try early.cut(.Some(ms(20)))) is .Err(moq.Error.Invalid { .. })
+        assert (try early.finish(.Some(moq.Timestamp { value: 80, scale: .None }))) is .Err(moq.Error.Invalid { .. })
+        assert window(source, "early")? is .Some(_)
+        assert (try early.finish(.Some(ms(40)))) is .Err(moq.Error.Invalid { .. })
+        assert window(source, "early")? == .None
+
+        // Media past the age cutoff evicts only what has an end.
+        let later = h264_track(broadcast, "later")?
+        defer moq.media.TrackProducer.release(move later)
+        later.write_frame(moq.Frame { payload: keyframe(), timestamp: ms(31_000) })?
+        later.finish(.Some(ms(31_040)))?
+        assert (try until_wanted(demand, true)) == .Err(.Closed)
+        assert window(source, "known")? == .None
+        assert window(source, "unknown")? is .Some(_)
+    }
+}
+
+@timeout(ms: 60_000)
+test "a video reader sees keyframes and which renditions are live" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let media = h264_track(broadcast, "hd")?
+        defer moq.media.TrackProducer.release(move media)
+        let demand = media.demand()?
+        defer moq.TrackDemand.release(move demand)
+        assert demand.name() == "hd"
+        media.write_frame(moq.Frame { payload: keyframe(), timestamp: ms(0) })?
+        let listed = catalog(source)?.video.get("hd")?
+        assert listed.codec == "avc3.64001f" && listed.enabled && listed.preference == 0
+        let reader = moq.media.TrackConsumer.subscribe(source, moq.media.TrackConfig { rendition: .Video { id: "hd", config: listed }, subscription: backlog() })?
+        defer moq.media.TrackConsumer.release(move reader)
+        until_wanted(demand, true)?
+
+        media.write_frame(moq.Frame { payload: annexb([DELTA]), timestamp: ms(40) })?
+        media.set_enabled(false)?
+        media.discontinuity()?
+        assert !catalog(source)?.video.get("hd")?.enabled
+        media.set_enabled(true)?
+        media.write_frame(moq.Frame { payload: keyframe(), timestamp: ms(200) })?
+        assert catalog(source)?.video.get("hd")?.enabled
+        media.finish(.Some(ms(240)))?
+        let key = std.enc.hex_str(keyframe())
+        assert drain(reader)? == ["$key@0/1000000 key", "0000000141e01234@40000/1000000", "end@40001", "$key@200000/1000000 key"]
+    }
+}
+
+@timeout(ms: 60_000)
+test "a byte stream splits into access units" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let stream = moq.media.TrackStreamProducer.video(broadcast, named("raw"), moq.media.VideoInit { format: moq.media.VideoFormat.h264(), data: [], label: .Some("raw") })?
+        defer moq.media.TrackStreamProducer.release(move stream)
+        let demand = stream.demand()?
+        defer moq.TrackDemand.release(move demand)
+        assert demand.name() == "raw"
+
+        // Split inside start codes and units alike.
+        let bytes = keyframe()
+        for _ in 0..3 { bytes.push_bytes(annexb([DELTA])) }
+        for byte in bytes { stream.write([byte])? }
+        stream.write([])?
+        let listed = catalog(source)?.video.get("raw")?
+        assert listed.label == .Some("raw")
+        assert listed.coded == .Some(moq.media.Dimensions { width: 1280, height: 720 })
+        let reader = moq.media.TrackConsumer.subscribe(source, moq.media.TrackConfig { rendition: .Video { id: "raw", config: listed }, subscription: backlog() })?
+        defer moq.media.TrackConsumer.release(move reader)
+        until_wanted(demand, true)?
+
+        // Disabled, it drops what it is given until it resumes on a keyframe. So it does the last two
+        // units above: one may yet grow, and the other ends only where a whole one follows.
+        stream.set_enabled(false)?
+        assert !catalog(source)?.video.get("raw")?.enabled
+        stream.write(annexb([DELTA]))?
+        stream.set_enabled(true)?
+        stream.write(annexb([DELTA]))?
+        stream.write(keyframe())?
+        stream.write(annexb([DELTA]))?
+        stream.finish()?
+        let units: Vec<str> = []
+        for read in drain(reader)? { units.push(read[..read.find("@")?].clone()) }
+        let key = std.enc.hex_str(keyframe())
+        let delta = std.enc.hex_str(annexb([DELTA]))
+        assert units == [key.clone(), delta.clone(), "end", key, delta]
+        assert (try stream.write([0])) == .Err(.Closed)
+        assert (try stream.finish()) == .Err(.Closed)
+        assert (try stream.set_enabled(true)) == .Err(.Closed)
+
+        // VP8 has no start codes to split on.
+        let error = refused(try moq.media.TrackStreamProducer.video(broadcast, named("vp8"), moq.media.VideoInit { format: moq.media.VideoFormat.vp8(), data: [] })) { move p => p.release() }
+        assert error is .Some(moq.Error.Codec { .. })
+        let closed = moq.media.TrackStreamProducer.video(broadcast, .Named(.None), moq.media.VideoInit { format: moq.media.VideoFormat.h265(), data: [] })?
+        defer moq.media.TrackStreamProducer.release(move closed)
+        closed.close()
+        closed.close()
+        assert refused(try closed.demand()) { move d => d.release() } == .Some(moq.Error.Closed)
+    }
+}
+
+@timeout(ms: 60_000)
+test "a higher rendition names the one below it" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let low = moq.media.TrackStreamProducer.video(broadcast, named("low"), moq.media.VideoInit { format: moq.media.VideoFormat.h264(), data: [] })?
+        defer moq.media.TrackStreamProducer.release(move low)
+        let mid = moq.media.TrackProducer.video(broadcast, named("mid"), moq.media.VideoInit { format: moq.media.VideoFormat.h264(), data: [], lower: .Some(.Stream(low.share())) })?
+        defer moq.media.TrackProducer.release(move mid)
+        let high = moq.media.TrackProducer.video(broadcast, named("high"), moq.media.VideoInit { format: moq.media.VideoFormat.h264(), data: [], lower: .Some(.Track(mid.share())) })?
+        defer moq.media.TrackProducer.release(move high)
+
+        // Each rung's track sits one priority below the last.
+        let priorities: Vec<i8> = []
+        for name in ["low", "mid", "high"] {
+            let reader = source.subscribe_track(name, .None)?
+            defer moq.TrackConsumer.release(move reader)
+            priorities.push(reader.info().priority)
+        }
+        assert priorities[1] == priorities[0] - 1
+        assert priorities[2] == priorities[0] - 2
+
+        // Audio is no rung, and neither is a closed track.
+        let audio = opus_track(broadcast, named("mic"))?
+        defer moq.media.TrackProducer.release(move audio)
+        let above_audio = refused(try moq.media.TrackProducer.video(broadcast, named("bad"), moq.media.VideoInit { format: moq.media.VideoFormat.h264(), data: [], lower: .Some(.Track(audio.share())) })) { move p => p.release() }
+        assert above_audio is .Some(moq.Error.Codec { .. })
+        mid.close()
+        let above_closed = refused(try moq.media.TrackProducer.video(broadcast, named("bad"), moq.media.VideoInit { format: moq.media.VideoFormat.h264(), data: [], lower: .Some(.Track(mid.share())) })) { move p => p.release() }
+        assert above_closed == .Some(moq.Error.Closed)
+    }
+}
+
+@timeout(ms: 60_000)
+test "options let go unused leave their handles open" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = h264_track(broadcast, "low")?
+        defer moq.media.TrackProducer.release(move track)
+        let stream = moq.media.TrackStreamProducer.video(broadcast, named("raw"), moq.media.VideoInit { format: moq.media.VideoFormat.h264(), data: [] })?
+        defer moq.media.TrackStreamProducer.release(move stream)
+        let timebase = moq.media.Timebase.new(broadcast)?
+        defer moq.media.Timebase.release(move timebase)
+        moq.media.Producer.Track(track.share()).release()
+        moq.media.VideoInit { format: moq.media.VideoFormat.h264(), data: [], lower: .Some(.Stream(stream.share())) }.release()
+        moq.media.ContainerInit { format: moq.media.ContainerFormat.ts(), data: [], timebase: .Some(timebase.share()) }.release()
+        moq.media.Target.Named(.None).release()
+
+        track.write_frame(moq.Frame { payload: keyframe(), timestamp: ms(0) })?
+        stream.write(keyframe())?
+        let container = moq.media.ContainerProducer.new(broadcast, moq.media.ContainerInit { format: moq.media.ContainerFormat.ts(), data: [], timebase: .Some(timebase.share()) })?
+        container.release()
+    }
+}
+
+@timeout(ms: 60_000)
+test "a subscriber's request becomes a media track" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let requests = broadcast.requests()?
+        defer moq.BroadcastRequests.release(move requests)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        scope {
+            // The subscribe waits for an answer.
+            let subscribing = fork { try moq.media.TrackConsumer.subscribe(source, moq.media.TrackConfig { rendition: .Audio { id: "asked", config: opus(.Legacy) }, subscription: backlog() }) }
+            let served = try serve_opus(broadcast, requests)
+            let reader = subscribing.join_ok()?
+            defer moq.media.TrackConsumer.release(move reader)
+            served?
+            assert catalog(source)?.audio.get("asked")?.codec == "opus"
+            // Released by then, it still delivers what it wrote.
+            assert reader.next()? == .Some(.Frame(moq.media.Frame { payload: b"\x08asked", timestamp: us(20_000), keyframe: true }))
+        }
+    }
+}
+
+/// Publish one packet on the track the next request asks for.
+priv fn serve_opus(broadcast: moq.BroadcastProducer, requests: moq.BroadcastRequests) needs { moq.Native } fails { moq.Error } {
+    let .Some(request) = requests.requested_track()? else { fail moq.Error.Internal("nobody asked") }
+    defer moq.TrackRequest.release(move request)
+    let media = opus_track(broadcast, .Requested(request.share()))?
+    defer moq.media.TrackProducer.release(move media)
+    // The request is answered, so it names nothing any more.
+    assert (try request.name()) is .Err(_)
+    let demand = media.demand()?
+    defer moq.TrackDemand.release(move demand)
+    assert demand.name() == "asked"
+    media.write_frame(moq.Frame { payload: b"\x08asked", timestamp: us(20_000) })?
+    media.finish()?
+}
+
+@timeout(ms: 60_000)
+test "each container publishes what it carries" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let mp4 = fmp4_init()
+        mp4.push_bytes(fmp4_fragment(1, 0, b"\x08\x00\x01"))
+        mp4.push_bytes(fmp4_fragment(2, 960, b"\x08\x00\x02"))
+        let audio = ["080001@0/1000000 key", "080002@20000/1000000"]
+        let sliced = ["0000000465888421@0/1000000 key", "0000000441e01234@33000/1000000"]
+        let delimiter = b"\x09\xf0"
+        let units = ["${std.enc.hex_str(annexb([delimiter, SPS, PPS, IDR]))}@0/1000000 key", "${std.enc.hex_str(annexb([delimiter, DELTA]))}@40000/1000000"]
+        let cases = [
+            (moq.media.ContainerFormat.fmp4(), move mp4, "opus", audio.clone()),
+            (moq.media.ContainerFormat.mkv(), webm(), "opus", move audio),
+            (moq.media.ContainerFormat.flv(), flv(), "avc1.64001f", move sliced),
+            (moq.media.ContainerFormat.ts(), ts(), "avc3.64001f", move units),
+        ]
+        for (format, data, codec, expected) in cases {
+            // Whole at construction, then a byte at a time.
+            for split in [false, true] {
+                let broadcast = moq.BroadcastProducer.new()?
+                defer moq.BroadcastProducer.release(move broadcast)
+                let source = broadcast.consume()?
+                defer moq.BroadcastConsumer.release(move source)
+                let init = if split { Vec.new<u8>() } else { data.clone() }
+                let container = moq.media.ContainerProducer.new(broadcast, moq.media.ContainerInit { format, data: move init })?
+                defer moq.media.ContainerProducer.release(move container)
+                if split { for byte in data { container.write([byte])? } }
+                container.finish()?
+                assert (try container.write([0])) == .Err(.Closed)
+                assert (try container.cut()) == .Err(.Closed)
+                assert (try container.finish()) == .Err(.Closed)
+
+                let found = catalog(source)?
+                assert found.audio.len() + found.video.len() == 1
+                let rendition = if found.audio.len() == 1 {
+                    let id = found.audio.keys_view()[0].clone()
+                    let config = found.audio.get(id)?
+                    assert config.codec == codec && config.sample_rate == 48_000 && config.channel_count == 2
+                    moq.media.Rendition.Audio { id, config }
+                } else {
+                    let id = found.video.keys_view()[0].clone()
+                    let config = found.video.get(id)?
+                    assert config.codec == codec && config.coded == .Some(moq.media.Dimensions { width: 1280, height: 720 })
+                    // From the stream's own timing information.
+                    assert config.framerate == .Some(24.0)
+                    moq.media.Rendition.Video { id, config }
+                }
+                let reader = moq.media.TrackConsumer.subscribe(source, moq.media.TrackConfig { rendition, subscription: backlog() })?
+                defer moq.media.TrackConsumer.release(move reader)
+                assert drain(reader)? == expected
+            }
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a container cut starts a group" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let container = moq.media.ContainerProducer.new(broadcast, moq.media.ContainerInit { format: moq.media.ContainerFormat.fmp4(), data: fmp4_init() })?
+        defer moq.media.ContainerProducer.release(move container)
+        container.write(fmp4_fragment(1, 0, b"\x08\x01"))?
+        container.cut()?
+        container.write(fmp4_fragment(2, 960, b"\x08\x02"))?
+        container.finish()?
+        let found = catalog(source)?
+        let id = found.audio.keys_view()[0].clone()
+        let config = found.audio.get(id)?
+        assert (config.end ?? 0) - (config.start ?? 0) == 40
+        let reader = moq.media.TrackConsumer.subscribe(source, moq.media.TrackConfig { rendition: .Audio { id, config }, subscription: backlog() })?
+        defer moq.media.TrackConsumer.release(move reader)
+        assert drain(reader)? == ["0801@0/1000000 key", "0802@20000/1000000 key"]
+    }
+}
+
+@timeout(ms: 60_000)
+test "a container refuses what it cannot parse" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        for format in [moq.media.ContainerFormat.flv(), moq.media.ContainerFormat.fmp4(), moq.media.ContainerFormat.mkv()] {
+            let error = refused(try moq.media.ContainerProducer.new(broadcast, moq.media.ContainerInit { format, data: b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" })) { move p => p.release() }
+            assert error is .Some(moq.Error.Codec { .. })
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a timebase keeps two containers of one source in step" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let timebase = moq.media.Timebase.new(broadcast)?
+        defer moq.media.Timebase.release(move timebase)
+        let firsts: Vec<u64> = []
+        let heard = ""
+        for start in [0u32, 48_000] {
+            let container = moq.media.ContainerProducer.new(broadcast, moq.media.ContainerInit { format: moq.media.ContainerFormat.fmp4(), data: fmp4_init(), timebase: .Some(timebase.share()) })?
+            defer moq.media.ContainerProducer.release(move container)
+            container.write(fmp4_fragment(1, start, b"\x08\x01"))?
+            container.finish()?
+            let found = catalog(source)?
+            let ids = found.audio.keys_view()
+            let id = ids[if ids[0] == heard { 1 } else { 0 }].clone()
+            heard = id.clone()
+            let config = found.audio.get(id)?
+            let reader = moq.media.TrackConsumer.subscribe(source, moq.media.TrackConfig { rendition: .Audio { id, config }, subscription: backlog() })?
+            defer moq.media.TrackConsumer.release(move reader)
+            let .Frame { frame } = some(reader.next()?)? else {
+                assert false
+                return
+            }
+            firsts.push(frame.timestamp.value)
+        }
+        // A second apart in the source, and so in the broadcast.
+        assert firsts[1] - firsts[0] == 1_000_000
+
+        let other = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move other)
+        let foreign = refused(try moq.media.ContainerProducer.new(other, moq.media.ContainerInit { format: moq.media.ContainerFormat.fmp4(), data: [], timebase: .Some(timebase.share()) })) { move p => p.release() }
+        let .Some(.Codec { reason }) = foreign else {
+            assert false
+            return
+        }
+        assert reason.contains("another broadcast")
+        timebase.close()
+        timebase.close()
+        let closed = refused(try moq.media.ContainerProducer.new(broadcast, moq.media.ContainerInit { format: moq.media.ContainerFormat.fmp4(), data: [], timebase: .Some(timebase.share()) })) { move p => p.release() }
+        assert closed == .Some(moq.Error.Closed)
+        other.close()?
+        assert refused(try moq.media.Timebase.new(other)) { move t => t.release() } == .Some(moq.Error.Closed)
+    }
+}
+
+@timeout(ms: 60_000)
+test "media groups decode in arrival order" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("media", .Some(moq.TrackInfo { max_age: .None, timescale: .Some(1_000_000) }))?
+        defer moq.TrackProducer.release(move track)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let groups = source.subscribe_track("media", .None)?
+        defer moq.TrackConsumer.release(move groups)
+
+        let first = track.append_group(moq.Frame { payload: legacy(1_000_000, b"a"), timestamp: ms(1) })?
+        defer moq.GroupProducer.release(move first)
+        let raw = some(groups.recv_group()?)?
+        defer moq.GroupConsumer.release(move raw)
+        let media = moq.media.GroupConsumer.new(raw, audio_rendition(.Legacy))?
+        defer moq.media.GroupConsumer.release(move media)
+        assert media.start() == 1000
+        assert (try raw.read_frame()) == .Err(.Cancelled)
+        // Its container's time, not the transport's.
+        assert media.next()? == .Some(moq.media.Frame { payload: b"a", timestamp: us(1_000_000), keyframe: true })
+
+        // A newer group lands while the first is stalled.
+        let second = track.append_group(moq.Frame { payload: legacy(1_040_000, b"c"), timestamp: ms(2) })?
+        defer moq.GroupProducer.release(move second)
+        let newer = some(groups.recv_group()?)?
+        defer moq.GroupConsumer.release(move newer)
+        let newer_media = moq.media.GroupConsumer.new(newer, audio_rendition(.Legacy))?
+        defer moq.media.GroupConsumer.release(move newer_media)
+        assert newer_media.start() == 2000
+        assert newer_media.next()? == .Some(moq.media.Frame { payload: b"c", timestamp: us(1_040_000), keyframe: true })
+
+        first.write_frame(moq.Frame { payload: legacy(1_020_000, b"b"), timestamp: us(1500) })?
+        assert media.next()? == .Some(moq.media.Frame { payload: b"b", timestamp: us(1_020_000), keyframe: false })
+        first.finish()?
+        assert media.next()? == .None
+        newer_media.cancel()
+        assert (try newer_media.next()) == .Err(.Cancelled)
+    }
+}
+
+@timeout(ms: 60_000)
+test "each container framing decodes" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let large = Vec.filled(5_000_000, 0xa5u8)
+        // The time each frame was sent at, its framing, and the time and payload it holds.
+        let cases: Vec<(moq.media.Container, Vec<u8>, u64, Vec<u8>)> = [
+            (.Legacy, legacy(70_000, b"\x01"), 70_000, [1]),
+            (.Legacy, legacy(70_000, large), 70_000, large.clone()),
+            // No property but a timestamp, 0x10.
+            (.Loc, b"\x05\x10\x80\x01\x11\x70\x01", 70_000, [1]),
+            (.Raw, b"\x01\x02", 5000, [1, 2]),
+            (.Raw, large.clone(), 5000, large.clone()),
+            // 1000 past its send time.
+            (.Cts, b"\x43\xe8\x01", 6000, [1]),
+        ]
+        for (container, sent, at, payload) in cases {
+            let broadcast = moq.BroadcastProducer.new()?
+            defer moq.BroadcastProducer.release(move broadcast)
+            let track = broadcast.publish_track("media", .Some(moq.TrackInfo { max_age: .None, timescale: .Some(1_000_000) }))?
+            defer moq.TrackProducer.release(move track)
+            let source = broadcast.consume()?
+            defer moq.BroadcastConsumer.release(move source)
+            track.write_frame(moq.Frame { payload: sent.clone(), timestamp: us(5000) })?
+            let media = moq.media.GroupConsumer.fetch(source, moq.media.GroupConfig { rendition: video_rendition(container), start: 5000, options: .Some(moq.FetchGroupOptions { priority: -7 }) })?
+            defer moq.media.GroupConsumer.release(move media)
+            assert media.start() == 5000
+            assert frames(media)? == [moq.media.Frame { payload: payload.clone(), timestamp: us(at), keyframe: true }]
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a CMAF fragment decodes with its init segment" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("cmaf", .Some(moq.TrackInfo { max_age: .None, timescale: .Some(48_000) }))?
+        defer moq.TrackProducer.release(move track)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        track.write_frame(moq.Frame { payload: fmp4_fragment(1, 9600, b"\x08\x01"), timestamp: moq.Timestamp { value: 9600, scale: .Some(48_000) } })?
+        let config = opus(.Cmaf(fmp4_init()))
+        // Another name in the catalog than on the broadcast.
+        config.track = .Some("cmaf")
+        let media = moq.media.GroupConsumer.fetch(source, moq.media.GroupConfig { rendition: .Audio { id: "listed", config }, start: 9600 })?
+        defer moq.media.GroupConsumer.release(move media)
+        let read = frames(media)?
+        assert read.len() == 1
+        assert read[0].payload == b"\x08\x01" && read[0].keyframe
+        let scale = read[0].timestamp.scale ?? 0
+        assert read[0].timestamp.value * 5 == scale
+    }
+}
+
+@timeout(ms: 60_000)
+test "a media group refuses what it cannot decode" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("media", .Some(moq.TrackInfo { max_age: .None, timescale: .Some(1_000_000) }))?
+        defer moq.TrackProducer.release(move track)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let groups = source.subscribe_track("media", .None)?
+        defer moq.TrackConsumer.release(move groups)
+
+        // A 2-byte varint cut short.
+        let group = track.append_group(moq.Frame { payload: [0x40], timestamp: ms(1) })?
+        defer moq.GroupProducer.release(move group)
+        let raw = some(groups.recv_group()?)?
+        defer moq.GroupConsumer.release(move raw)
+        let empty: Vec<u8> = []
+        assert refused(try moq.media.GroupConsumer.new(raw, audio_rendition(.Cmaf(move empty)))) { move g => g.release() } is .Some(moq.Error.Codec { .. })
+        assert refused(try moq.media.GroupConsumer.new(raw, audio_rendition(.Unknown))) { move g => g.release() } is .Some(_)
+        // Neither refusal took the group.
+        let media = moq.media.GroupConsumer.new(raw, audio_rendition(.Legacy))?
+        defer moq.media.GroupConsumer.release(move media)
+        assert (try media.next()) is .Err(_)
+
+        let read = track.append_group(moq.Frame { payload: legacy(0, b"a"), timestamp: ms(2) })?
+        defer moq.GroupProducer.release(move read)
+        let started = some(groups.recv_group()?)?
+        defer moq.GroupConsumer.release(move started)
+        assert started.read_frame()? is .Some(_)
+        assert refused(try moq.media.GroupConsumer.new(started, audio_rendition(.Legacy))) { move g => g.release() } == .Some(moq.Error.AlreadyCommitted)
+
+        let unknown = moq.media.TrackConfig { rendition: video_rendition(.Unknown) }
+        assert refused(try moq.media.TrackConsumer.subscribe(source, unknown)) { move t => t.release() } is .Some(_)
+        let missing = moq.media.GroupConfig { rendition: .Video { id: "nowhere", config: moq.media.Video { codec: "vp8", description: .None, coded: .None, display_aspect: .None, bitrate: .None, framerate: .None, container: .Raw } }, start: 0 }
+        assert refused(try moq.media.GroupConsumer.fetch(source, missing)) { move g => g.release() } is .Some(_)
+    }
+}
+
+@timeout(ms: 60_000)
+test "a media reader reports gaps and ends" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("media", .Some(moq.TrackInfo { max_age: .None, timescale: .Some(1_000_000) }))?
+        defer moq.TrackProducer.release(move track)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        // Every optional field set, so one written askew would fail the call.
+        let config = moq.media.Audio {
+            start: .Some(0)
+            end: .Some(std.u64.MAX)
+            timescale: 48_000
+            label: .Some("Mikro 🎤")
+            broadcast: .Some("")
+            track: .Some("media")
+            codec: "opus"
+            description: .Some(opus_head())
+            sample_rate: 48_000
+            channel_count: 2
+            bitrate: .Some(128_000)
+            enabled: true
+            autoselect: false
+            preference: -1
+            container: .Legacy
+            jitter: .Some(std.time.millis(0))
+            warmup: .Some(std.time.nanos(1_500_000_001))
+        }
+        let reader = moq.media.TrackConsumer.subscribe(source, moq.media.TrackConfig { rendition: .Audio { id: "listed", config } })?
+        defer moq.media.TrackConsumer.release(move reader)
+        // Groups created here leave the keys between them owed: a break, not a skip.
+        let requests = track.requests()?
+        defer moq.TrackRequests.release(move requests)
+        send(requests, 10_000, b"first")?
+        assert reader.next()? == .Some(.Frame(moq.media.Frame { payload: b"first", timestamp: us(10_000), keyframe: true }))
+        // An empty frame ends the encoder's media.
+        send(requests, 20_000, b"")?
+        assert reader.next()? == .Some(.Gap { timestamp: us(10_000), duration: std.time.millis(10) })
+        assert reader.next()? == .Some(.End(us(20_000)))
+        send(requests, 20_001, b"resumed")?
+        assert reader.next()? == .Some(.Frame(moq.media.Frame { payload: b"resumed", timestamp: us(20_001), keyframe: true }))
+        track.finish()?
+        assert reader.next()? == .None
+    }
+}
+
+/// One group of one legacy frame.
+priv fn send(requests: moq.TrackRequests, at: u64, payload: [u8]) needs { moq.Native } fails { moq.Error } {
+    let group = requests.create_group(moq.Frame { payload: legacy(at, payload), timestamp: us(at) })?
+    defer moq.GroupProducer.release(move group)
+    group.finish()?
+}
+
+/// What Rust reads `w` as.
+priv fn reread(w: moq.internal.Writer) -> moq.internal.Reader needs { moq.Native } { moq.internal.Reader.new(w.finish()) }
+
+test "renditions and reads survive the buffer encoding" {
+    provide { moq.Native } {
+        // No publisher of this library lists these values, so read back what would be sent.
+        let bare = moq.media.Audio { codec: "", description: .None, sample_rate: 0, channel_count: 0, bitrate: .None, container: .Unknown, autoselect: false }
+        let full = moq.media.Audio {
+            start: .Some(0)
+            end: .Some(std.u64.MAX)
+            timescale: std.u32.MAX
+            label: .Some("日本語 🎈")
+            broadcast: .Some("./source")
+            track: .Some("")
+            codec: "flac"
+            description: .Some([])
+            sample_rate: 192_000
+            channel_count: 8
+            bitrate: .Some(1)
+            enabled: false
+            autoselect: true
+            preference: std.i32.MIN
+            container: .Cmaf(Vec.filled(2_000_000, 7u8))
+            jitter: .Some(std.time.millis(0))
+            warmup: .Some(std.time.nanos(1))
+        }
+        for audio in [move bare, move full] {
+            let w = moq.internal.Writer.new()
+            moq.internal.write_media_audio(audio, mut w)
+            let r = reread(w)
+            assert moq.internal.read_media_audio(mut r) == audio
+            r.finish()
+        }
+        for container in [moq.media.Container.Legacy, .Loc, .Raw, .Cts] {
+            let video = moq.media.Video {
+                codec: "av01"
+                description: .Some([0, 255])
+                coded: .Some(moq.media.Dimensions { width: 0, height: std.u32.MAX })
+                display_aspect: .None
+                bitrate: .None
+                preference: -1
+                framerate: .Some(-0.1)
+                jitter: .Some(std.time.nanos(3_600_000_000_001))
+                container: container.clone()
+            }
+            let w = moq.internal.Writer.new()
+            moq.internal.write_media_video(video, mut w)
+            let r = reread(w)
+            assert moq.internal.read_media_video(mut r) == video
+            r.finish()
+        }
+
+        // A negative wait is over, since Rust's durations have no sign.
+        let past = moq.internal.Writer.new()
+        past.put_duration(std.time.Duration { ns: -1_500_000_001 })
+        past.put_duration(std.time.nanos(1_500_000_001))
+        let durations = reread(past)
+        assert durations.get_duration() == std.time.nanos(0)
+        assert durations.get_duration() == std.time.nanos(1_500_000_001)
+        durations.finish()
+
+        // The library sends no unknown read, so spell one out as it would.
+        let w = moq.internal.Writer.new()
+        w.put_bool(true)
+        w.put_len(4)
+        assert moq.internal.lift_optional_media_read(w.finish()) == .Some(.Unknown)
+    }
+}

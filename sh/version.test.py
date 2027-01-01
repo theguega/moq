@@ -77,6 +77,8 @@ class Versions(unittest.TestCase):
                 "go": "0.21\n",
             }.get(ecosystem, "0.21.3\n")
             self.write(path, value)
+        self.write("blood/moq/package.blood", 'Package {\n    name: "moq"\n    version: "0.21.3"\n}\n')
+        self.write("blood/moq/config.blood", 'pub const IMPLEMENTATION: str = "moq-blood/0.21.3"\n')
         self.write("kt/moq/build.gradle.kts", 'val MOQ_FFI_RANGE = "[0.21.0,0.22)"\n')
         self.write(
             "uv.lock",
@@ -218,6 +220,8 @@ class Versions(unittest.TestCase):
         for ecosystem in module.WRAPPERS:
             self.assertEqual(packages[ecosystem, module.WRAPPERS[ecosystem][0]], "0.22.0")
         self.assertEqual((self.root / "go/wrapper/VERSION").read_text(), "0.22\n")
+        for path, pattern in module.VERSION_COPIES["blood"]:
+            self.assertEqual(module.captured((self.root / path).read_text(), pattern), "0.22.0")
         self.assertIn('version = "0.22.0", optional = true', (self.root / "rs/shared/Cargo.toml").read_text())
         lock = tomllib.loads((self.root / "Cargo.lock").read_text())
         self.assertEqual(next(p["version"] for p in lock["package"] if p["name"] == "promoted"), "0.22.0")

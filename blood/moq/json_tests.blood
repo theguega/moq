@@ -1,0 +1,489 @@
+namespace moq.json
+
+priv fn ms(value: u64) -> moq.Timestamp { moq.Timestamp { value, scale: .Some(1000) } }
+
+priv fn at(event: moq.json.WindowEvent, value: u64) -> Option<moq.json.WindowTimed> {
+    .Some(moq.json.WindowTimed { event: event.clone(), timestamp: ms(value) })
+}
+
+priv fn timed(value: str, at: u64) -> Option<moq.json.Value> {
+    .Some(moq.json.Value { value: value.clone(), timestamp: ms(at) })
+}
+
+/// The error `made` holds. A handle made after all is released.
+priv fn refused<T: ?Discard>(move made: Result<T, moq.Error>, release: (move T) -> ()) -> Option<moq.Error> {
+    match move made {
+        .Ok(handle) => {
+            release(move handle)
+            .None
+        }
+        .Err(error) => .Some(error)
+    }
+}
+
+/// A track a reader gets whole, however late it reads.
+priv fn kept(compression: Option<moq.Compression> = .None) -> moq.TrackInfo {
+    moq.TrackInfo { max_age: .None, timescale: .Some(1000), compression }
+}
+
+/// Every group from the first, oldest first.
+priv fn history() -> Option<moq.Subscription> {
+    let first = moq.Range { start: .Some(moq.Timestamp { value: 0, scale: .None }), order: .Some(.Ascending) }
+    .Some(moq.Subscription { delay: moq.Delay { min: .None, max: .None }, ranges: .Some([first]) })
+}
+
+/// Wait until some subscriber wants the track, or none does.
+priv fn until_wanted(demand: moq.TrackDemand, wanted: bool) needs { moq.Native } fails { moq.Error } {
+    while demand.wanted_changed()? != wanted {}
+}
+
+@timeout(ms: 60_000)
+test "a snapshot reader sees each state in order or skips to the newest" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let info = moq.TrackInfo { max_age: .None, timescale: .Some(1_000_000), compression: .Some(moq.Compression.deflate()) }
+        let track = broadcast.publish_track("status", .Some(info))?
+        defer moq.TrackProducer.release(move track)
+        let producer = moq.json.SnapshotProducer.new(broadcast, track, moq.json.SnapshotConfig {})?
+        defer moq.json.SnapshotProducer.release(move producer)
+        assert (try track.write_frame(moq.Frame { payload: [], timestamp: ms(0) })) == .Err(.Closed)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let reader = moq.json.SnapshotConsumer.new(source, "status")?
+        defer moq.json.SnapshotConsumer.release(move reader)
+
+        for n in 1..=4 { producer.update("{\"viewers\":$n}", ms(n))? }
+        // The track's timescale, not the caller's.
+        assert reader.next()? == .Some(moq.json.Value { value: "{\"viewers\":1}", timestamp: moq.Timestamp { value: 1000, scale: .Some(1_000_000) } })
+        assert reader.next()? == .Some(moq.json.Value { value: "{\"viewers\":2}", timestamp: moq.Timestamp { value: 2000, scale: .Some(1_000_000) } })
+        assert reader.latest()? == .Some(moq.json.Value { value: "{\"viewers\":4}", timestamp: moq.Timestamp { value: 4000, scale: .Some(1_000_000) } })
+
+        producer.finish()?
+        assert reader.latest()? == .None
+        assert reader.next()? == .None
+        assert (try producer.update("5", ms(5))) == .Err(.Closed)
+        assert (try producer.finish()) == .Err(.Closed)
+    }
+}
+
+@timeout(ms: 60_000)
+test "deltas decide whether an update opens a group" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        for deltas in [true, false] {
+            let broadcast = moq.BroadcastProducer.new()?
+            defer moq.BroadcastProducer.release(move broadcast)
+            let track = broadcast.publish_track("status", .Some(kept()))?
+            defer moq.TrackProducer.release(move track)
+            let producer = moq.json.SnapshotProducer.new(broadcast, track, moq.json.SnapshotConfig { deltas })?
+            defer moq.json.SnapshotProducer.release(move producer)
+            let source = broadcast.consume()?
+            defer moq.BroadcastConsumer.release(move source)
+            let raw = source.subscribe_track_ordered("status", history())?
+            defer moq.OrderedTrackConsumer.release(move raw)
+
+            producer.update("{\"a\":1,\"b\":2}", ms(1))?
+            producer.update("{\"a\":1,\"b\":3}", ms(2))?
+            producer.finish()?
+            let groups: u64 = 0
+            let frames: u64 = 0
+            loop {
+                let .Some(group) = raw.next_group()? else { break }
+                defer moq.GroupConsumer.release(move group)
+                groups += 1
+                while group.read_frame()? is .Some(_) { frames += 1 }
+            }
+            assert frames == 2
+            assert groups == (if deltas { 1 } else { 2 })
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a stream delivers every record as written" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        // Megabytes of text whose characters take one to four bytes each.
+        let long = "\""
+        for _ in 0..200_000 { long.push("aé語🎈\u{1}") }
+        long = long.replace("\u{1}", "\\n")
+        long.push("\"")
+        assert long.len() > 2_000_000
+        let records = ["0", "null", "\"\"", "{\"naïve\":\"日本語 🎈 \\\"quoted\\\" \\\\\"}", "[1,[2,{\"x\":-1.5}]]", long]
+        assert moq.Compression.deflate().name() == "deflate"
+        for compression in [Option<moq.Compression>.None, .Some(moq.Compression.deflate())] {
+            let broadcast = moq.BroadcastProducer.new()?
+            defer moq.BroadcastProducer.release(move broadcast)
+            let track = broadcast.publish_track("events", .Some(kept(compression)))?
+            defer moq.TrackProducer.release(move track)
+            let producer = moq.json.StreamProducer.new(broadcast, track)?
+            defer moq.json.StreamProducer.release(move producer)
+            let source = broadcast.consume()?
+            defer moq.BroadcastConsumer.release(move source)
+            let reader = moq.json.StreamConsumer.new(source, "events")?
+            defer moq.json.StreamConsumer.release(move reader)
+
+            for i in 0..records.len() {
+                producer.append(records[i], ms(i * 20))?
+                assert reader.next()? == timed(records[i], i * 20)
+            }
+            producer.finish()?
+            assert reader.next()? == .None
+            assert (try producer.append("1", ms(1000))) == .Err(.Closed)
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a window reports pushes and pops" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("log", .Some(kept(.Some(moq.Compression.deflate()))))?
+        defer moq.TrackProducer.release(move track)
+        let producer = moq.json.WindowProducer.new(track, moq.json.WindowConfig {})?
+        defer moq.json.WindowProducer.release(move producer)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let reader = moq.json.WindowConsumer.new(source, "log")?
+        defer moq.json.WindowConsumer.release(move reader)
+        let demand = producer.demand()?
+        defer moq.TrackDemand.release(move demand)
+        assert demand.name() == "log"
+        until_wanted(demand, true)?
+
+        for n in 0..3 { producer.push("\"ñ$n\"", ms(n))? }
+        producer.pop(2, ms(3))?
+        // Clamped to the one record left.
+        producer.pop(std.u64.MAX, ms(4))?
+        for n in 0..3 { assert reader.next()? == at(.Push { index: n, value: "\"ñ$n\"" }, n) }
+        assert reader.next()? == at(.Pop { start: 0, end: 2 }, 3)
+        assert reader.next()? == at(.Pop { start: 2, end: 3 }, 4)
+
+        producer.finish()?
+        assert (try producer.push("3", ms(5))) == .Err(.Closed)
+        assert (try producer.pop(1, ms(5))) == .Err(.Closed)
+        assert (try producer.cut()) == .Err(.Closed)
+        assert reader.next()? == .None
+    }
+}
+
+@timeout(ms: 60_000)
+test "a window cut restates what it holds" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("log", .Some(kept()))?
+        defer moq.TrackProducer.release(move track)
+        let producer = moq.json.WindowProducer.new(track, moq.json.WindowConfig {})?
+        defer moq.json.WindowProducer.release(move producer)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let raw = source.subscribe_track_ordered("log", history())?
+        defer moq.OrderedTrackConsumer.release(move raw)
+        let reader = moq.json.WindowConsumer.new(source, "log")?
+        defer moq.json.WindowConsumer.release(move reader)
+
+        for n in 0..3 { producer.push("$n", ms(n))? }
+        producer.pop(1, ms(3))?
+        for n in 0..3 { assert reader.next()? == at(.Push { index: n, value: "$n" }, n) }
+        assert reader.next()? == at(.Pop { start: 0, end: 1 }, 3)
+        producer.cut()?
+        producer.push("3", ms(4))?
+
+        let .Some(before) = raw.next_group()? else {
+            assert false
+            return
+        }
+        moq.GroupConsumer.release(move before)
+        let .Some(group) = raw.next_group()? else {
+            assert false
+            return
+        }
+        defer moq.GroupConsumer.release(move group)
+        let .Some(header) = group.read_frame()? else {
+            assert false
+            return
+        }
+        assert Vec.into_str(header.payload)? == "{\"offset\":1,\"records\":[1,2,3]}"
+        // The reader already had the restated records.
+        assert reader.next()? == at(.Push { index: 3, value: "3" }, 4)
+        producer.finish()?
+        assert reader.next()? == .None
+    }
+}
+
+@timeout(ms: 60_000)
+test "a window checkpoint bounds what a late reader gets" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let info = kept()
+        info.refresh = moq.TrackRefresh { ratio: .Some(1) }
+        let track = broadcast.publish_track("log", .Some(info))?
+        defer moq.TrackProducer.release(move track)
+        let producer = moq.json.WindowProducer.new(track, moq.json.WindowConfig { checkpoint_records: .Some(2) })?
+        defer moq.json.WindowProducer.release(move producer)
+        for n in 0..5 { producer.push("$n", ms(n))? }
+
+        // This join crosses the refresh ratio, so the producer restates the checkpoint.
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let joiner = source.subscribe_track_ordered("log", .None)?
+        defer moq.OrderedTrackConsumer.release(move joiner)
+        loop {
+            let .Some(group) = joiner.next_group()? else {
+                assert false
+                return
+            }
+            defer moq.GroupConsumer.release(move group)
+            if group.start() > 0 { break }
+        }
+        let reader = moq.json.WindowConsumer.new(source, "log")?
+        defer moq.json.WindowConsumer.release(move reader)
+        let .Some(skip) = reader.next()? else {
+            assert false
+            return
+        }
+        assert skip.event == .Skip { start: 0, end: 3 }
+        for n in 3..5 {
+            let .Some(push) = reader.next()? else {
+                assert false
+                return
+            }
+            assert push.event == .Push { index: n, value: "$n" }
+        }
+        producer.finish()?
+        assert reader.next()? == .None
+    }
+}
+
+@timeout(ms: 60_000)
+test "each reader gets the history it asks for" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let log = broadcast.publish_track("log", .Some(kept()))?
+        defer moq.TrackProducer.release(move log)
+        let window = moq.json.WindowProducer.new(log, moq.json.WindowConfig {})?
+        defer moq.json.WindowProducer.release(move window)
+        let status = broadcast.publish_track("status", .Some(kept()))?
+        defer moq.TrackProducer.release(move status)
+        let snapshot = moq.json.SnapshotProducer.new(broadcast, status, moq.json.SnapshotConfig { deltas: false })?
+        defer moq.json.SnapshotProducer.release(move snapshot)
+        let events = broadcast.publish_track("events", .Some(kept()))?
+        defer moq.TrackProducer.release(move events)
+        let stream = moq.json.StreamProducer.new(broadcast, events)?
+        defer moq.json.StreamProducer.release(move stream)
+        for n in 0..3 {
+            window.push("$n", ms(n))?
+            window.cut()?
+            snapshot.update("$n", ms(n))?
+            stream.append("$n", ms(n))?
+        }
+
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let windows = moq.json.WindowConsumer.new(source, "log", history())?
+        defer moq.json.WindowConsumer.release(move windows)
+        let snapshots = moq.json.SnapshotConsumer.new(source, "status", history())?
+        defer moq.json.SnapshotConsumer.release(move snapshots)
+        let streams = moq.json.StreamConsumer.new(source, "events", history())?
+        defer moq.json.StreamConsumer.release(move streams)
+        for n in 0..3 {
+            assert windows.next()? == at(.Push { index: n, value: "$n" }, n)
+            assert snapshots.next()? == timed("$n", n)
+            assert streams.next()? == timed("$n", n)
+        }
+
+        // No JSON reader holds media back, even for a zero delay.
+        let held = Option.Some(moq.Subscription { delay: moq.Delay { min: .Some(std.time.millis(0)), max: .None } })
+        assert refused(try moq.json.WindowConsumer.new(source, "log", held)) { move r => r.release() } == .Some(moq.Error.Unsupported)
+        assert refused(try moq.json.SnapshotConsumer.new(source, "status", held)) { move r => r.release() } == .Some(moq.Error.Unsupported)
+        assert refused(try moq.json.StreamConsumer.new(source, "events", held)) { move r => r.release() } == .Some(moq.Error.Unsupported)
+    }
+}
+
+@timeout(ms: 60_000)
+test "producers report whether anyone reads" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let status = broadcast.publish_track("status", .Some(kept()))?
+        defer moq.TrackProducer.release(move status)
+        let snapshot = moq.json.SnapshotProducer.new(broadcast, status, moq.json.SnapshotConfig {})?
+        defer moq.json.SnapshotProducer.release(move snapshot)
+        let events = broadcast.publish_track("events", .Some(kept()))?
+        defer moq.TrackProducer.release(move events)
+        let stream = moq.json.StreamProducer.new(broadcast, events)?
+        defer moq.json.StreamProducer.release(move stream)
+        let snapshot_demand = snapshot.demand()?
+        defer moq.TrackDemand.release(move snapshot_demand)
+        let stream_demand = stream.demand()?
+        defer moq.TrackDemand.release(move stream_demand)
+        assert snapshot_demand.name() == "status"
+        assert stream_demand.name() == "events"
+        assert !snapshot_demand.wanted() && !stream_demand.wanted()
+
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let snapshots = moq.json.SnapshotConsumer.new(source, "status")?
+        defer moq.json.SnapshotConsumer.release(move snapshots)
+        let streams = moq.json.StreamConsumer.new(source, "events")?
+        defer moq.json.StreamConsumer.release(move streams)
+        until_wanted(snapshot_demand, true)?
+        until_wanted(stream_demand, true)?
+        assert snapshot_demand.wanted() && stream_demand.wanted()
+
+        snapshots.cancel()
+        streams.cancel()
+        until_wanted(snapshot_demand, false)?
+        until_wanted(stream_demand, false)?
+        assert (try snapshots.next()) == .Err(.Cancelled)
+        assert (try snapshots.latest()) == .Err(.Cancelled)
+        assert (try streams.next()) == .Err(.Cancelled)
+
+        snapshot.finish()?
+        assert (try until_wanted(snapshot_demand, true)) == .Err(.Closed)
+    }
+}
+
+@timeout(ms: 60_000)
+test "cancelling ends a read in another task" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("log", .Some(kept()))?
+        defer moq.TrackProducer.release(move track)
+        let producer = moq.json.WindowProducer.new(track, moq.json.WindowConfig {})?
+        defer moq.json.WindowProducer.release(move producer)
+        let demand = producer.demand()?
+        defer moq.TrackDemand.release(move demand)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let reader = moq.json.WindowConsumer.new(source, "log")?
+        defer moq.json.WindowConsumer.release(move reader)
+        scope {
+            let reading = fork { try reader.next() }
+            let wanted = try until_wanted(demand, true)
+            reader.cancel()
+            let read = reading.join_ok()
+            wanted?
+            assert read == .Err(.Cancelled)
+        }
+        assert (try reader.next()) == .Err(.Cancelled)
+    }
+}
+
+@timeout(ms: 60_000)
+test "a closed producer refuses calls and its name is free" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        // Twice under each name.
+        for _ in 0..2 {
+            let status = broadcast.publish_track("status", .Some(kept()))?
+            defer moq.TrackProducer.release(move status)
+            let snapshot = moq.json.SnapshotProducer.new(broadcast, status, moq.json.SnapshotConfig {})?
+            defer moq.json.SnapshotProducer.release(move snapshot)
+            let events = broadcast.publish_track("events", .Some(kept()))?
+            defer moq.TrackProducer.release(move events)
+            let stream = moq.json.StreamProducer.new(broadcast, events)?
+            defer moq.json.StreamProducer.release(move stream)
+            let log = broadcast.publish_track("log", .Some(kept()))?
+            defer moq.TrackProducer.release(move log)
+            let window = moq.json.WindowProducer.new(log, moq.json.WindowConfig {})?
+            defer moq.json.WindowProducer.release(move window)
+            // Another handle to an object, not another object.
+            let same = window.share()
+            defer moq.json.WindowProducer.release(move same)
+            for _ in 0..2 {
+                snapshot.close()
+                stream.close()
+                same.close()
+            }
+            assert (try snapshot.update("1", ms(0))) == .Err(.Closed)
+            assert (try stream.append("1", ms(0))) == .Err(.Closed)
+            assert (try window.push("1", ms(0))) == .Err(.Closed)
+            assert (try stream.finish()) == .Err(.Closed)
+            assert (try window.finish()) == .Err(.Closed)
+            assert refused(try snapshot.demand()) { move d => d.release() } == .Some(moq.Error.Closed)
+            assert refused(try stream.demand()) { move d => d.release() } == .Some(moq.Error.Closed)
+            assert refused(try window.demand()) { move d => d.release() } == .Some(moq.Error.Closed)
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "what is not JSON or not timed is refused" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("events", .Some(kept()))?
+        defer moq.TrackProducer.release(move track)
+        let producer = moq.json.StreamProducer.new(broadcast, track)?
+        defer moq.json.StreamProducer.release(move producer)
+        for bad in ["", "{", "nope", "1 2"] { assert (try producer.append(bad, ms(0))) is .Err(moq.Error.Json { .. }) }
+        assert (try producer.append("1", moq.Timestamp { value: 0, scale: .None })) is .Err(moq.Error.Invalid { .. })
+        // A refused record is not in the log.
+        producer.append("\"kept\"", ms(0))?
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let reader = moq.json.StreamConsumer.new(source, "events")?
+        defer moq.json.StreamConsumer.release(move reader)
+        assert reader.next()? == timed("\"kept\"", 0)
+
+        let untimed = broadcast.publish_track("untimed", .None)?
+        defer moq.TrackProducer.release(move untimed)
+        assert refused(try moq.json.SnapshotProducer.new(broadcast, untimed, moq.json.SnapshotConfig {})) { move p => p.release() } is .Some(moq.Error.Invalid { .. })
+        assert refused(try moq.json.StreamProducer.new(broadcast, untimed)) { move p => p.release() } is .Some(moq.Error.Invalid { .. })
+        assert refused(try moq.json.WindowProducer.new(untimed, moq.json.WindowConfig {})) { move p => p.release() } is .Some(moq.Error.Invalid { .. })
+
+        let other = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move other)
+        let foreign = other.publish_track("foreign", .Some(kept()))?
+        defer moq.TrackProducer.release(move foreign)
+        assert refused(try moq.json.StreamProducer.new(broadcast, foreign)) { move p => p.release() } is .Some(moq.Error.Codec { .. })
+        // Refused, the track is still its caller's.
+        foreign.write_frame(moq.Frame { payload: [], timestamp: ms(0) })?
+    }
+}
+
+@timeout(ms: 60_000)
+test "a released log is asked for again" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let requests = broadcast.requests()?
+        defer moq.BroadcastRequests.release(move requests)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let reader = moq.json.StreamConsumer.new(source, "events")?
+        defer moq.json.StreamConsumer.release(move reader)
+        for serve in [false, true] {
+            let .Some(request) = requests.requested_track()? else {
+                assert false
+                return
+            }
+            defer moq.TrackRequest.release(move request)
+            assert request.name()? == "events"
+            let track = request.accept(.Some(kept()))?
+            defer moq.TrackProducer.release(move track)
+            let producer = moq.json.StreamProducer.new(broadcast, track)?
+            defer moq.json.StreamProducer.release(move producer)
+            if serve {
+                producer.append("\"served again\"", ms(0))?
+                assert reader.next()? == timed("\"served again\"", 0)
+            }
+        }
+    }
+}
+
+test "a window event this version cannot name is unknown" {
+    provide { moq.Native } {
+        let unknown = moq.internal.Writer.new()
+        unknown.put_bool(true)
+        unknown.put_len(4)
+        moq.internal.write_timestamp(ms(7), mut unknown)
+        assert moq.internal.lift_optional_json_window_timed(unknown.finish()) == .Some(moq.json.WindowTimed { event: .Unknown, timestamp: ms(7) })
+    }
+}

@@ -9,7 +9,7 @@ description: AsyncSequence MoQ client, server, media, and codec bindings for iOS
 
 `Moq` Swift package: `AsyncSequence` streams, `Sendable` handles, and `Task` cancellation wired to the Rust core via a prebuilt XCFramework (`MoqFFI`) for iOS 16+, iOS Simulator, and macOS 12.3+.
 
-> **Maintenance-only:** the Swift wrapper receives bug fixes and compile-compatibility updates only (new features land in Rust, TypeScript, Python, C++, and C).
+> **Maintenance-only:** the Swift wrapper receives bug fixes and compile-compatibility updates only (new features land in Rust, TypeScript, Python, C++, Blood, and C).
 
 ```swift ignore
 dependencies: [
