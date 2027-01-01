@@ -136,7 +136,7 @@ create_release() {
         release_notes "$tag" "$prev_tag" >"$notes"
         local -a release_args=("$tag" --title "$title" --notes-file "$notes")
         case "$tag" in
-            moq-ffi-v* | libmoq-v* | moq-gst-v* | c-v* | cpp-v* | swift-ffi-v*)
+            moq-ffi-v* | libmoq-v* | moq-gst-v* | c-v* | cpp-v* | blood-v* | swift-ffi-v*)
                 release_args+=(--latest=false)
                 ;;
         esac
@@ -154,7 +154,7 @@ create_release() {
     gh release upload "$tag" "$artifacts_dir"/* --clobber
     local -a edit_args=("$tag" --title "$title")
     case "$tag" in
-        moq-ffi-v* | libmoq-v* | moq-gst-v* | c-v* | cpp-v* | swift-ffi-v*)
+        moq-ffi-v* | libmoq-v* | moq-gst-v* | c-v* | cpp-v* | blood-v* | swift-ffi-v*)
             edit_args+=(--latest=false)
             ;;
     esac

@@ -53,3 +53,16 @@ standalone packages. To activate a pin, commit the new minor's published
 version and all four hashes. Dispatch `release-c.yml` and `release-cpp.yml`
 on that branch with default inputs before landing. Both dry runs check
 installed consumers of packages built from the actual downloads.
+
+## Blood
+
+The Blood package has its own `blood-v*` tags and no native build. One archive
+holds its sources, the bindings rendered from the release that C and C++ pin
+(`FFI_VERSION` and `FFI_SHA256.json`), and the URL and SHA-256 of a native
+archive per target. Those native archives are attached to the same Blood
+release: each is the pinned one without its shared library, which a linker
+would prefer to the static one. `release-blood.yml` needs the pin, so dispatch it
+with the other two when activating one. Weekly release leaves it out: `main`'s
+wrapper can use `moq-ffi` APIs the pinned release lacks, and a shared minor cut
+clears the pin until the new archives exist. `just blood check` covers source
+builds in the merge queue.

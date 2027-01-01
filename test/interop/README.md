@@ -24,19 +24,19 @@ relay to pick the claim's node: these lanes are where a relay answers that end t
 since a Rust client always names one.
 
 Every publisher also sends an Opus tone, one sine per channel, and every subscriber
-decodes it. Python and C++ send a mono 440 Hz tone; the rest send 440 Hz left and
+decodes it. Python, C++, and Blood send a mono 440 Hz tone; the rest send 440 Hz left and
 660 Hz right, so a channel swap fails too. The Rust CLI imports it from ffmpeg in
 fragmented MP4, as both an Opus and an AAC rendition, so AAC import and decode cross
 every subscriber (the wire-compat lanes send Opus alone; see
 [Released wire compatibility](#released-wire-compatibility)). The browser decodes the picture
 and the tone from a looping file through `<moq-publish>`'s file source and encodes both, rather
 than capturing Chromium's fake camera and microphone: those run on timers that skip a late tick,
-so a runner short of CPU splices the captured tone with no timestamp gap. The Python, Go, Kotlin, Swift, and
-C++ clients encode it through `moq-ffi` at a 2.5 ms
+so a runner short of CPU splices the captured tone with no timestamp gap. The Python, Go, Kotlin, Swift,
+C++, and Blood clients encode it through `moq-ffi` at a 2.5 ms
 frame duration, so the matrix covers the FFI audio path with a non-default codec config.
 Each subscriber decodes every audio rendition with what it already has: moq-audio for Rust (the
 `interop-audio` client, since the CLI has no PCM output), `moq-ffi` for Python,
-Go, Kotlin, Swift, and C++, `libmoq` for C, `decodebin` on each `audio_N` pad for GStreamer, and
+Go, Kotlin, Swift, C++, and Blood, `libmoq` for C, `decodebin` on each `audio_N` pad for GStreamer, and
 the libav WebCodecs fallback (`@moq/libav`) under Node and Bun. Each writes the first
 600 ms of PCM and frame timestamps of each rendition, named by its codec, for
 [`tone.py`](tone.py), which requires the
@@ -168,6 +168,7 @@ player survive the publication lifecycle. See [Media QA](#media-qa).
 | Kotlin | `kt/moq` (+ `kt/moq-ffi`) | `sh/kt/generate.sh` + Gradle JVM application | publish (video + audio) + subscribe |
 | Swift | `swift/Sources/Moq` (+ `rs/moq-ffi`) | `swiftc` + host shared library | publish (video + audio) + subscribe |
 | C++ | `cpp/moq` (+ `rs/moq-ffi`, `find_package(moq-cpp)`) | `cmake` build + install of `cpp/moq` (uniffi-bindgen-cpp), then `cmake` for the client | publish (video + audio) + subscribe |
+| Blood | `blood/moq` (+ `rs/moq-ffi`) | `sh/blood/stage.sh` (uniffi-bindgen-blood) + `blood build` | publish (video + audio) + subscribe |
 | Browser | `js/watch` + `js/publish` | `vite build` + headless Chromium (Playwright) | publish (video + audio) + rendered playback |
 | Native JS | `js/net` + `js/hang` + the npm `@moq/web-transport` polyfill | `node` and `bun` | subscribe |
 | C | `rs/libmoq` | `cargo build` + `cc` | subscribe |
@@ -176,7 +177,7 @@ player survive the publication lifecycle. See [Media QA](#media-qa).
 The native JS, C, and GStreamer clients subscribe only by choice
 (publishing media needs an encoder the native JS runtimes lack, the C client is
 intentionally minimal, and `moqsink` publishing needs request-pad muxing this
-client doesn't drive). Rust, Python, Go, Kotlin, Swift, C++, and the browser publish.
+client doesn't drive). Rust, Python, Go, Kotlin, Swift, C++, Blood, and the browser publish.
 
 The Rust, C, and GStreamer rows build in one `cargo build`, so their shared
 dependencies compile once; a compile error there fails the whole run.
@@ -199,6 +200,10 @@ The C++ client builds against the package the way an external project would:
 then builds `clients/cpp` with `find_package(moq-cpp)` pointed at that prefix. A
 shell without `cmake` or `uniffi-bindgen-cpp` (the nix devShell ships both)
 marks the cell unavailable.
+
+The Blood client builds against a copy of `blood/moq` in the run directory,
+staged with `sh/blood/stage.sh` as `just blood check` stages the checkout's. A
+shell without `blood` (the nix devShell ships it) marks the cell unavailable.
 
 The GStreamer client builds the `moqsrc` plugin from `rs/moq-gst` and points
 `GST_PLUGIN_PATH` at it, then reads a broadcast with
@@ -224,7 +229,7 @@ subtree and each subscriber with one to read it, so every cell also covers the
 Clients that print the grant the relay sent back over AUTH, as an
 `auth granted publish=[...] subscribe=[...]` line, must report exactly what
 their token implies: the Rust CLI (a `moq_net::auth` debug log), the Python,
-Go, Kotlin, Swift, and C++ clients (read through moq-ffi before they start), and the native
+Go, Kotlin, Swift, C++, and Blood clients (read through moq-ffi before they start), and the native
 JS subscribers. A cell whose grant is missing or wrong fails even when media
 flowed. libmoq's frozen ABI and GStreamer expose no grant, and the browser's
 shared connection keeps its session private, so their cells check media alone. AUTH is only on the work-in-progress
@@ -235,7 +240,7 @@ their defaults, so the matrix also crosses versions through the relay, which
 accepts both.
 
 After the matrix, each publisher whose withholding the harness can read (Rust,
-Python, Go, Kotlin, Swift, and C++, which log moq-net's error) runs once more with a token that
+Python, Go, Kotlin, Swift, C++, and Blood, which log moq-net's error) runs once more with a token that
 excludes its broadcast. It must log an error naming the path without losing its session, and
 every subscriber must time out. The Rust CLI must then exit non-zero naming the path too. The
 browser publisher withholds as well, but its driver reports no error to read.
@@ -299,7 +304,7 @@ The browser pins through the `versions` attribute on `<moq-watch>` and
 ## Running locally
 
 You need the workspace toolchain on `PATH` (cargo, ffmpeg, bun, uv, go,
-uniffi-bindgen-go, JDK, Gradle, swiftc, cmake, uniffi-bindgen-cpp, a C/C++ compiler).
+uniffi-bindgen-go, JDK, Gradle, swiftc, cmake, uniffi-bindgen-cpp, blood, a C/C++ compiler).
 `nix develop` provides the workspace tools and the matching Playwright Chromium.
 The Swift client loads swiftc on demand from the flake on Linux and uses Xcode on macOS.
 
@@ -307,7 +312,7 @@ The Swift client loads swiftc on demand from the flake on Linux and uses Xcode o
 # Default: rust publishes, rust subscribes (a fast sanity check).
 just test interop
 
-# Full matrix: rust/python/go/kt/swift/cpp/browser publish and everyone subscribes.
+# Full matrix: rust/python/go/kt/swift/cpp/blood/browser publish and everyone subscribes.
 just test interop --all
 
 # Pick your own axes:
@@ -338,8 +343,9 @@ just test interop-negative
 just test media
 ```
 
-Subscriber names: `rust`, `python`, `go`, `kt`, `swift`, `cpp`, `js` (browser), `js-native-node`,
-`js-native-bun`, `c`, `gst`. Publisher names: `rust`, `python`, `go`, `kt`, `swift`, `cpp`, `js`.
+Subscriber names: `rust`, `python`, `go`, `kt`, `swift`, `cpp`, `blood`, `js` (browser),
+`js-native-node`, `js-native-bun`, `c`, `gst`. Publisher names: `rust`, `python`, `go`, `kt`, `swift`, `cpp`,
+`blood`, `js`.
 
 The diff-scoped run pairs each affected client with Rust and with any other
 affected clients. It skips the Rust/JS wire preflight for client-only diffs.
@@ -657,6 +663,7 @@ clients/
   kt/src/main/kotlin/     publish/subscribe via kt/moq (import dev.moq)
   swift/main.swift        publish/subscribe via swift/Sources/Moq (import Moq)
   cpp/main.cpp            publish/subscribe via cpp/moq (find_package(moq-cpp))
+  blood/main.blood        publish/subscribe via blood/moq
   js/                     headless-Chromium publish/subscribe via @moq/watch + @moq/publish
     driver.ts             the interop matrix's browser publisher/subscriber
     close.ts              the refused session's close code and reason

@@ -38,6 +38,7 @@ on:
       - Shipping sizes
       - Weekly
       - Weekly release
+      - Release Blood
       - release-brew
       - Release C
       - Release Cpp

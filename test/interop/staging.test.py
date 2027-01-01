@@ -222,6 +222,14 @@ rm -rf "$TARGET_BASE"
                     "interop --publishers rust,kt,swift --subscribers rust,kt,swift",
                 ],
             ),
+            (
+                "workspace.blood\nblood/moq/config.blood\ntest/interop/clients/blood/main.blood\n",
+                "--changed main",
+                [
+                    "interop scope: publishers=rust,blood subscribers=rust,blood",
+                    "interop --publishers rust,blood --subscribers rust,blood",
+                ],
+            ),
             ("doc/lib/c/README.md\n", "--changed main", ["interop scope: no client changes"]),
             (
                 "go/wrapper/b.go\nrs/moq-ffi/src/lib.rs\n",

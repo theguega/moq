@@ -26,10 +26,11 @@ def pascal(field: str) -> str:
     return "".join(word.capitalize() for word in field.split("_"))
 
 
-# Page -> how a Rust field is spelled there. C and Python keep the snake_case
+# Page -> how a Rust field is spelled there. Blood, C, and Python keep the snake_case
 # of the generated record; Swift and Kotlin lowerCamelCase it; Go
 # PascalCases it.
 PAGES = {
+    "doc/lib/blood/index.md": lambda field: field,
     "doc/lib/c/index.md": lambda field: field,
     "doc/lib/cpp/index.md": lambda field: field,
     "doc/lib/py/index.md": lambda field: field,

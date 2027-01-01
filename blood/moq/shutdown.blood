@@ -1,0 +1,8 @@
+namespace moq
+
+/// Stop the library's worker threads and wait for them, for a program about to exit or unload
+/// this code. Calls that wait, then and later, fail with `moq.Error.Cancelled`, and handles stay
+/// safe to release. There is no way to start again.
+///
+/// A program that simply returns from `main` needs none of this.
+pub fn shutdown() needs { moq.Native } { moq.Native.stop() }

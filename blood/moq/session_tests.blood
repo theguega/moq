@@ -1,0 +1,1035 @@
+/// A client and a server over loopback.
+namespace moq
+
+test "a client reads what a server publishes" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let server = local_server(.Separate { publish: .Some(origin.share()), consume: .None })?
+        defer moq.Server.release(move server)
+        moq.Server.release(server.share())
+
+        let route = origin.route("hello", moq.RouteOptions {})?
+        defer moq.Route.release(move route)
+        let broadcast = route.broadcast()
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .Some(moq.TrackInfo { max_age: .None, timescale: .Some(1000) }))?
+        defer moq.TrackProducer.release(move track)
+        track.write_frame(text_frame("over the wire", at_ms(7)))?
+        route.announce()?
+
+        scope {
+            let accepting = fork { serve_one(server)? }
+            let text = try read_one("https://${server.local_addr()}", "hello", "data")
+            accepting.join()?
+            assert text? == "over the wire"
+        }
+    }
+}
+
+/// Both ends of one connection. Release both.
+priv struct Pair {
+    client: moq.Session
+    server: moq.Session
+}
+
+priv fn accept_one(server: moq.Server) -> moq.Session needs { moq.Native } fails { moq.Error } {
+    let request = next_session(server)?
+    defer moq.Request.release(move request)
+    moq.Request.release(request.share())
+    request.accept(moq.default_origins())?
+}
+
+priv fn next_session(server: moq.Server) -> moq.Request needs { moq.Native } fails { moq.Error } {
+    let .Some(request) = server.accept()? else { fail ended() }
+    request
+}
+
+/// Dial `server` and accept it at the other end.
+priv fn connect_pair(client: moq.Client, server: moq.Server) -> Pair needs { moq.Native, std.tasks.Tasks } fails { moq.Error } {
+    scope {
+        let accepting = fork { accept_one(server)? }
+        let dialed = try client.connect("https://${server.local_addr()}")
+        // A dial that failed leaves nobody to accept.
+        if dialed.is_err() { server.cancel() }
+        match move accepting.join() {
+            .Ok(accepted) => match move dialed {
+                .Ok(session) => Pair { client: move session, server: move accepted },
+                .Err(e) => {
+                    moq.Session.release(move accepted)
+                    fail e
+                }
+            },
+            .Err(e) => {
+                let why = failure_of(move dialed) { move s => moq.Session.release(move s) }
+                fail why ?? e
+            }
+        }
+    }
+}
+
+/// A server and a client that speak only `version`, and publish and consume through the session's own origins.
+priv fn versioned_server(version: str) -> moq.Server needs { moq.Native } fails { moq.Error } {
+    let config = moq.server_defaults(.Generate(["localhost"]))
+    config.bind = .Some("127.0.0.1:0")
+    config.versions = [version.clone()]
+    moq.Server.listen(move config)?
+}
+
+priv fn versioned_client(version: str) -> moq.Client needs { moq.Native } fails { moq.Error } {
+    let config = local_client_config()
+    config.versions = [version.clone()]
+    moq.Client.new(move config)?
+}
+
+/// A client that never redials, so its session ends with its connection.
+priv fn once_client() -> moq.Client needs { moq.Native } fails { moq.Error } {
+    let config = local_client_config()
+    config.mode = .Once
+    moq.Client.new(move config)?
+}
+
+@timeout(ms: 30000)
+test "both ends know the connection" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = versioned_server("moq-lite-07")?
+        defer moq.Server.release(move server)
+        let client = versioned_client("moq-lite-07")?
+        defer moq.Client.release(move client)
+        moq.Client.release(client.share())
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        defer moq.Session.release(move ours)
+        defer moq.Session.release(move theirs)
+        assert ours.transport() == .Some(.WebTransport)
+        assert theirs.transport() == .Some(.WebTransport)
+        let state = ours.state()
+        assert state.phase == .Connected("moq-lite-07")
+        assert state.connects == 1
+        let stats = ours.stats()
+        assert stats.version == .Some("moq-lite-07")
+        assert stats.rtt is .Some(_)
+        assert stats.bytes_sent is .Some(_)
+        let fingerprints = server.cert_fingerprints()
+        assert fingerprints.len() == 1
+        assert fingerprints[0].len() == 64
+    }
+}
+
+/// What a request said, and the session it became.
+priv struct Taken {
+    session: moq.Session
+    path: str
+    query: Option<str>
+    url: Option<str>
+    transport: moq.Transport
+    implementation: Option<str>
+    /// Why each answer after the first was refused.
+    again: Vec<Option<moq.Error>>
+}
+
+priv fn take_request(server: moq.Server) -> Taken needs { moq.Native } fails { moq.Error } {
+    let request = next_session(server)?
+    defer moq.Request.release(move request)
+    let session = request.accept(moq.default_origins())?
+    Taken {
+        session: move session
+        path: request.path()
+        query: request.query()
+        url: request.url()
+        transport: request.transport()
+        implementation: request.peer_implementation()
+        again: [
+            failure_of(try request.accept(moq.default_origins())) { move s => moq.Session.release(move s) },
+            (try request.reject(5)).err(),
+            (try request.reject_unauthorized()).err(),
+        ]
+    }
+}
+
+@timeout(ms: 30000)
+test "a server sees what a client asks for, and answers it once" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = local_server(moq.default_origins())?
+        defer moq.Server.release(move server)
+        let config = local_client_config()
+        config.implementation = .Some("test-app/1.0 ${moq.IMPLEMENTATION}")
+        let client = moq.Client.new(move config)?
+        defer moq.Client.release(move client)
+        let url = "https://${server.local_addr()}/room/one?jwt=abc"
+        scope {
+            let taking = fork { take_request(server)? }
+            let refused = dial_failure(client, url)
+            let Taken { session, path, query, url: asked, transport, implementation, again } = taking.join()?
+            moq.Session.release(move session)
+            assert refused is .None
+            assert path == "/room/one"
+            assert query == .Some("jwt=abc")
+            assert asked == .Some(url)
+            assert transport == .WebTransport
+            assert (implementation ?? "").starts_with("test-app/1.0 ${moq.IMPLEMENTATION} moq-ffi/")
+            for answer in again { assert answer == .Some(.AlreadyResponded) }
+        }
+    }
+}
+
+/// How a server turns one client away.
+@derive(Copy)
+priv enum Refusal {
+    Unauthorized
+    Code
+    Cancel
+}
+
+priv fn refuse_one(server: moq.Server, how: Refusal) needs { moq.Native } fails { moq.Error } {
+    let request = next_session(server)?
+    defer moq.Request.release(move request)
+    match how {
+        .Unauthorized => request.reject_unauthorized()?,
+        .Code => request.reject(404)?,
+        .Cancel => {
+            request.cancel()
+            assert (try request.reject(1)).err() == .Some(.Cancelled)
+        }
+    }
+}
+
+/// Why a dial failed that the server answered with `how`.
+priv fn refused_dial(how: Refusal) -> Option<moq.Error> needs { moq.Native, std.tasks.Tasks } fails { moq.Error } {
+    let server = local_server(moq.default_origins())?
+    defer moq.Server.release(move server)
+    let client = once_client()?
+    defer moq.Client.release(move client)
+    scope {
+        let refusing = fork { refuse_one(server, how)? }
+        let refused = dial_failure(client, "https://${server.local_addr()}")
+        refusing.join()?
+        refused
+    }
+}
+
+priv fn dial_failure(client: moq.Client, url: str) -> Option<moq.Error> needs { moq.Native } {
+    failure_of(try client.connect(url)) { move s => moq.Session.release(move s) }
+}
+
+@timeout(ms: 30000)
+test "a refused dial says why" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let .Some(unauthorized) = refused_dial(.Unauthorized)? else { fail ended() }
+        assert unauthorized.is_auth()
+        let .Some(.Protocol { details }) = refused_dial(.Code)? else { fail ended() }
+        assert details.scope == .Session
+        assert details.code == 64 + 404
+        assert refused_dial(.Cancel)? == .Some(.Closed)
+    }
+}
+
+priv fn listen_failure(move config: moq.ServerConfig) -> Option<moq.Error> needs { moq.Native } {
+    failure_of(try moq.Server.listen(move config)) { move s => moq.Server.release(move s) }
+}
+
+priv fn bound_config(address: str) -> moq.ServerConfig {
+    let config = moq.server_defaults(.Generate(["localhost"]))
+    config.bind = .Some(address.clone())
+    config
+}
+
+@timeout(ms: 30000)
+test "a server refuses a configuration it cannot use" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        assert listen_failure(bound_config("not-an-address")) is .Some(.Config { .. })
+        let unversioned = bound_config("127.0.0.1:0")
+        unversioned.versions = ["moq-lite-99"]
+        assert listen_failure(move unversioned) is .Some(.Config { .. })
+        let missing = bound_config("127.0.0.1:0")
+        missing.tls = .Files([moq.TlsKeyPair { cert: "/nowhere/cert.pem", key: "/nowhere/key.pem" }])
+        assert listen_failure(move missing) is .Some(_)
+        let keylog = bound_config("127.0.0.1:0")
+        keylog.quic.keylog = .Some(true)
+        let .Some(.Config { reason }) = listen_failure(move keylog) else { fail ended() }
+        assert reason.contains("SSLKEYLOGFILE")
+    }
+}
+
+@timeout(ms: 30000)
+test "cancelling a server frees its port and ends its accept" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = local_server(moq.default_origins())?
+        defer moq.Server.release(move server)
+        let address = server.local_addr()
+        assert address.starts_with("127.0.0.1:")
+        assert listen_failure(bound_config(address)) is .Some(.Bind { .. })
+        let fingerprints = server.cert_fingerprints()
+        scope {
+            let accepting = fork { refuse_one(server, .Code)? }
+            server.cancel()
+            assert accepting.join().err() == .Some(.Cancelled)
+        }
+        assert server.cert_fingerprints() == fingerprints
+        let rebound = moq.Server.listen(bound_config(address))?
+        defer moq.Server.release(move rebound)
+        assert rebound.local_addr() == address
+    }
+}
+
+priv fn client_failure(move config: moq.ClientConfig) -> Option<moq.Error> needs { moq.Native } {
+    failure_of(try moq.Client.new(move config)) { move c => moq.Client.release(move c) }
+}
+
+@timeout(ms: 30000)
+test "a client refuses what it can never dial" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let unversioned = local_client_config()
+        unversioned.versions = ["moq-lite-99"]
+        assert client_failure(move unversioned) is .Some(.Config { .. })
+        let untimed = local_client_config()
+        untimed.timeout = .Duration(std.time.millis(0))
+        assert client_failure(move untimed) is .Some(.Config { .. })
+        let streamless = local_client_config()
+        streamless.quic.max_streams = .Some(0)
+        assert client_failure(move streamless) is .Some(.Config { .. })
+
+        let client = local_client()?
+        defer moq.Client.release(move client)
+        assert dial_failure(client, "gopher://127.0.0.1:1") is .Some(.Refused { .. })
+        assert dial_failure(client, "not a url") is .Some(.Url { .. })
+        client.cancel()
+        assert dial_failure(client, "https://127.0.0.1:1") == .Some(.Cancelled)
+    }
+}
+
+@timeout(ms: 30000)
+test "a dial nobody answers fails within its timeout" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        // It never accepts, so the handshake cannot end.
+        let server = local_server(moq.default_origins())?
+        defer moq.Server.release(move server)
+        let config = local_client_config()
+        config.timeout = .Duration(std.time.millis(100))
+        config.websocket = .Disabled
+        let client = moq.Client.new(move config)?
+        defer moq.Client.release(move client)
+        assert dial_failure(client, "https://${server.local_addr()}") is .Some(.Connect { .. })
+    }
+}
+
+/// Accept every session and hold it until the server is cancelled.
+priv fn serve_all(server: moq.Server) -> u64 needs { moq.Native } {
+    let sessions = Vec.new_linear<moq.Session>()
+    defer Vec.drain_with(move sessions) { move s => moq.Session.release(move s) }
+    loop {
+        match move (try accept_one(server)) {
+            .Ok(session) => { sessions.push_linear(move session) }
+            .Err(e) => { if e == ended() || e == .Cancelled { return sessions.len() } }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a cancelled accept and a cancelled connect can be made again" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = local_server(moq.default_origins())?
+        defer moq.Server.release(move server)
+        let client = local_client()?
+        defer moq.Client.release(move client)
+        let url = "https://${server.local_addr()}"
+        let idle = try {
+            with_timeout(std.time.millis(50)) { refuse_one(server, .Code)? }
+            false
+        } catch { std.tasks.Timeout {} => true, _ => ? }
+        assert idle
+        let unanswered = try {
+            with_timeout(std.time.millis(200)) { moq.Session.release(move client.connect(url)?) }
+            false
+        } catch { std.tasks.Timeout {} => true, _ => ? }
+        assert unanswered
+
+        scope {
+            let serving = fork { serve_all(server) }
+            let refused = dial_failure(client, url)
+            server.cancel()
+            let served = serving.join_ok()
+            assert refused is .None
+            assert served > 0
+        }
+    }
+}
+
+/// Wait for a phase, passing over the ones before it.
+priv fn until_phase(session: moq.Session, wanted: moq.ConnectionPhase -> bool) -> moq.ConnectionState needs { moq.Native } fails { moq.Error } {
+    let state = session.state()
+    loop {
+        if wanted(state.phase) { return state }
+        state = session.state_changed(state.revision)?
+    }
+}
+
+/// Accept the redial once `gate` opens, and keep it.
+priv fn accept_after(server: moq.Server, gate: std.sync.Latch) -> moq.Session needs { moq.Native } fails { moq.Error } {
+    gate.wait()
+    accept_one(server)?
+}
+
+@timeout(ms: 60000)
+test "a client redials when its session drops, and resumes what it listed" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let server = local_server(.Separate { publish: .Some(origin.share()), consume: .None })?
+        defer moq.Server.release(move server)
+        let config = local_client_config()
+        config.mode = .Redial {
+            backoff: moq.Backoff { initial: .Some(std.time.millis(20)), multiplier: .Some(2), max: .Duration(std.time.millis(200)) }
+            goaway: moq.Handover { redirect: .Ignore, handover: .Some(std.time.seconds(1)) }
+            restart: .Handoff
+        }
+        let client = moq.Client.new(move config)?
+        defer moq.Client.release(move client)
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        defer moq.Session.release(move ours)
+        defer moq.Session.release(move theirs)
+        let grants = ours.grants()
+        defer moq.GrantConsumer.release(move grants)
+        moq.GrantConsumer.release(grants.share())
+        let consumer = ours.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let announced = consumer.announced(moq.AnnounceConfig {})?
+        defer moq.AnnounceConsumer.release(move announced)
+
+        // Nothing accepts the redial until the gate opens, so the client stays disconnected.
+        let gate = std.sync.Latch.new(1)
+        scope {
+            let accepting = fork { accept_after(server, gate)? }
+            theirs.cancel(0)
+            let dropped = try until_phase(ours) { p => p is .Disconnected { .. } }
+            let offline = ours.transport() is .None && ours.stats().version is .None && grants.grant() is .None
+            gate.count_down()
+            let back = try until_phase(ours) { p => p is .Connected { .. } }
+            let again = accepting.join()?
+            defer moq.Session.release(move again)
+            assert dropped?.phase is .Disconnected { failure: .Some(_) }
+            assert offline
+            assert back?.connects == 2
+            assert ours.transport() == .Some(.WebTransport)
+
+            // The same listing hears of a route made only now.
+            let route = origin.route("after", moq.RouteOptions {})?
+            defer moq.Route.release(move route)
+            let .Some(event) = next_seen(announced)? else { fail ended() }
+            assert event.present
+            assert event.prefix == "after"
+        }
+        ours.cancel(0)
+        ours.closed()?
+    }
+}
+
+@timeout(ms: 30000)
+test "a session dialed once ends with its connection" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = local_server(moq.default_origins())?
+        defer moq.Server.release(move server)
+        let client = once_client()?
+        defer moq.Client.release(move client)
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        defer moq.Session.release(move ours)
+        defer moq.Session.release(move theirs)
+        theirs.cancel(64 + 9)
+        // Only the first code counts.
+        theirs.cancel(0)
+        let .Some(.Protocol { details }) = (try ours.closed()).err() else { fail ended() }
+        assert details.scope == .Session
+        assert details.code == 64 + 9
+        let last = until_phase(ours) { p => p is .Closed { .. } }?
+        assert last.phase is .Closed { failure: .Some(.Protocol { .. }) }
+        assert (try ours.state_changed(last.revision)).err() is .Some(.Protocol { .. })
+        assert ours.transport() is .None
+    }
+}
+
+@timeout(ms: 30000)
+test "releasing the last handle of a session closes it at the peer" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = local_server(moq.default_origins())?
+        defer moq.Server.release(move server)
+        let client = once_client()?
+        defer moq.Client.release(move client)
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        let second = ours.share()
+        moq.Session.release(move ours)
+        let held = second.transport()
+        moq.Session.release(move second)
+        defer moq.Session.release(move theirs)
+        assert held == .Some(.WebTransport)
+        assert (try theirs.closed()).err() == .Some(.Closed)
+    }
+}
+
+/// The broadcast at `path` once the peer announces it, which a bare request does not wait for.
+priv fn announced_broadcast(session: moq.Session, path: str) -> moq.BroadcastConsumer needs { moq.Native } fails { moq.Error } {
+    let origin = session.consume()
+    defer moq.OriginConsumer.release(move origin)
+    let following = origin.follow(path)?
+    defer moq.Following.release(move following)
+    let .Some(broadcast) = following.available()? else { fail ended() }
+    broadcast
+}
+
+@timeout(ms: 30000)
+test "a shutdown delivers what was finished" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = versioned_server("moq-lite-07")?
+        defer moq.Server.release(move server)
+        let client = versioned_client("moq-lite-07")?
+        defer moq.Client.release(move client)
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        defer moq.Session.release(move ours)
+        defer moq.Session.release(move theirs)
+        // The client publishes, and the server reads.
+        let origin = ours.publish()
+        defer moq.OriginProducer.release(move origin)
+        let track = route_named(origin, "from/client")?
+        defer moq.TrackProducer.release(move track)
+        let found = announced_broadcast(theirs, "from/client")?
+        defer moq.BroadcastConsumer.release(move found)
+        let reader = found.subscribe_track_ordered("data", .None)?
+        defer moq.OrderedTrackConsumer.release(move reader)
+        assert text_of(reader.read_frame()?) == .Some("from/client")
+        track.write_frame(text_frame("tail", key(1)))?
+        track.finish()?
+        ours.shutdown()
+        ours.closed()?
+        assert ours.state().phase == .Closed(.None)
+        assert text_of(reader.read_frame()?) == .Some("tail")
+        assert reader.read_frame()? is .None
+    }
+}
+
+@timeout(ms: 30000)
+test "one origin for both directions, and a proxy, relay between clients" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let relay = moq.OriginProducer.new(moq.OriginConfig { proxy: true })
+        defer moq.OriginProducer.release(move relay)
+        let server = local_server(.Shared(relay.share()))?
+        defer moq.Server.release(move server)
+        let client = versioned_client("moq-lite-07")?
+        defer moq.Client.release(move client)
+        let Pair { client: publisher, server: first } = connect_pair(client, server)?
+        defer moq.Session.release(move publisher)
+        defer moq.Session.release(move first)
+        let Pair { client: viewer, server: second } = connect_pair(client, server)?
+        defer moq.Session.release(move viewer)
+        defer moq.Session.release(move second)
+
+        let origin = publisher.publish()
+        defer moq.OriginProducer.release(move origin)
+        let track = route_named(origin, "relayed")?
+        defer moq.TrackProducer.release(move track)
+        let broadcast = announced_broadcast(viewer, "relayed")?
+        defer moq.BroadcastConsumer.release(move broadcast)
+        assert read_track(broadcast, "data")? == .Some("relayed")
+    }
+}
+
+/// The identity of the next route to appear.
+priv fn next_identity(announced: moq.AnnounceConsumer) -> moq.Identity needs { moq.Native } fails { moq.Error } {
+    match move announced.next()? {
+        .Some(.Present { announce }) => {
+            let identity = announce.route.identity.share()
+            announce.release()
+            identity
+        }
+        .Some(.Absent { announce }) => {
+            announce.release()
+            fail ended()
+        }
+        .Some(.Unknown) | .None => fail ended()
+    }
+}
+
+@timeout(ms: 30000)
+test "an identity minted for an old wire pins only as it is" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = versioned_server("moq-lite-06")?
+        defer moq.Server.release(move server)
+        let client = versioned_client("moq-lite-06")?
+        defer moq.Client.release(move client)
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        defer moq.Session.release(move ours)
+        defer moq.Session.release(move theirs)
+        let origin = theirs.publish()
+        defer moq.OriginProducer.release(move origin)
+        let track = route_named(origin, "live")?
+        defer moq.TrackProducer.release(move track)
+        let consumer = ours.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let announced = consumer.announced(moq.AnnounceConfig {})?
+        defer moq.AnnounceConsumer.release(move announced)
+        let minted = next_identity(announced)?
+        defer moq.Identity.release(move minted)
+        assert minted.is_minted()
+        let pinned = consumer.request("live", .Some(minted.share()))?
+        moq.BroadcastConsumer.release(move pinned)
+
+        // The same text, named, is another identity, which nothing serves.
+        let named = moq.Identity.parse(minted.text())?
+        defer moq.Identity.release(move named)
+        assert !named.equals(minted)
+        assert !named.is_minted()
+        let refused = failure_of(try consumer.request("live", .Some(named.share()))) { move b => moq.BroadcastConsumer.release(move b) }
+        assert kind_of(refused) == .Some(.Unroutable)
+    }
+}
+
+/// Every path in both directions, for good.
+priv fn everything() -> Option<moq.Grant> { .Some(moq.Grant { publish: [""], subscribe: [""], expires: .None }) }
+
+/// Wait until the peer grants the session everything.
+priv fn until_granted(session: moq.Session) needs { moq.Native } fails { moq.Error } {
+    let grants = session.grants()
+    defer moq.GrantConsumer.release(move grants)
+    let grant = grants.read()
+    loop {
+        if grant == everything() { return }
+        grant = grants.changed()?
+    }
+}
+
+priv fn tokens_of(session: moq.Session) -> moq.Tokens needs { moq.Native } fails { moq.Error } {
+    let .Some(tokens) = session.tokens() else { fail ended() }
+    tokens
+}
+
+@timeout(ms: 30000)
+test "a session's tokens are each answered" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = versioned_server("moq-lite-07")?
+        defer moq.Server.release(move server)
+        let config = local_client_config()
+        config.versions = ["moq-lite-07"]
+        config.tokens = ["setup"]
+        let client = moq.Client.new(move config)?
+        defer moq.Client.release(move client)
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        defer moq.Session.release(move ours)
+        defer moq.Session.release(move theirs)
+        until_granted(ours)?
+        until_granted(theirs)?
+        // A server presents none.
+        assert failure_of(try tokens_of(theirs)) { move t => moq.Tokens.release(move t) } == .Some(ended())
+
+        let grants = ours.grants()
+        defer moq.GrantConsumer.release(move grants)
+        assert grants.grant() == everything()
+        grants.cancel()
+        assert (try grants.changed()).err() == .Some(.Cancelled)
+
+        let tokens = tokens_of(ours)?
+        defer moq.Tokens.release(move tokens)
+        moq.Tokens.release(tokens.share())
+        assert failure_of(try tokens.watch("")) { move w => moq.TokenWatch.release(move w) } is .Some(.Config { .. })
+        let extra = tokens.watch("extra")?
+        defer moq.TokenWatch.release(move extra)
+        moq.TokenWatch.release(extra.share())
+        let pending = moq.TokenStatus { verdict: .Pending, grant: .None }
+        assert extra.read() == pending
+        // A server that verifies no tokens of its own refuses another, and the first stays.
+        tokens.set(["setup", "extra"])?
+        assert (try tokens.answered()).err() == .Some(.Unsupported)
+        let refused = moq.TokenStatus { verdict: .Refused(.Unsupported), grant: .None }
+        assert extra.changed()? == refused
+        assert extra.status() == refused
+        let setup = tokens.watch("setup")?
+        defer moq.TokenWatch.release(move setup)
+        assert setup.status() == moq.TokenStatus { verdict: .Granted, grant: everything() }
+        setup.cancel()
+        assert (try setup.changed()).err() == .Some(.Cancelled)
+        assert setup.status().verdict == .Granted
+
+        let idle = tokens.watch("idle")?
+        defer moq.TokenWatch.release(move idle)
+        ours.cancel(0)
+        assert (try idle.changed()).err() == .Some(.Closed)
+    }
+}
+
+@timeout(ms: 30000)
+test "a credential is answered, rides a route and a claim, and is withdrawn" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = versioned_server("moq-lite-07")?
+        defer moq.Server.release(move server)
+        let client = versioned_client("moq-lite-07")?
+        defer moq.Client.release(move client)
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        defer moq.Session.release(move ours)
+        defer moq.Session.release(move theirs)
+        assert failure_of(try ours.credential("")) { move c => moq.Credential.release(move c) } is .Some(.Config { .. })
+        let credential = ours.credential("extra")?
+        defer moq.Credential.release(move credential)
+        assert (try credential.answered()).err() == .Some(.Unsupported)
+
+        let origin = ours.publish()
+        defer moq.OriginProducer.release(move origin)
+        let route = origin.route("room/x", moq.RouteOptions { hidden: true })?
+        defer moq.Route.release(move route)
+        let claim = origin.claim("live", moq.RouteOptions { hidden: true })?
+        defer moq.Claim.release(move claim)
+        route.set_auth(.Some(credential.share()))?
+        claim.set_auth(.Some(credential.share()))?
+        route.set_auth(.None)?
+        claim.set_auth(.None)?
+
+        credential.cancel()
+        assert (try credential.answered()).err() == .Some(.Cancelled)
+        assert (try route.set_auth(.Some(credential.share()))).err() == .Some(.Cancelled)
+        assert (try claim.set_auth(.Some(credential.share()))).err() == .Some(.Cancelled)
+    }
+}
+
+@timeout(ms: 30000)
+test "viewers share the receive estimate within their ceilings" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = local_server(moq.default_origins())?
+        defer moq.Server.release(move server)
+        let client = once_client()?
+        defer moq.Client.release(move client)
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        defer moq.Session.release(move ours)
+        defer moq.Session.release(move theirs)
+        let viewers = ours.viewers()
+        defer moq.Viewers.release(move viewers)
+        moq.Viewers.release(viewers.share())
+        let viewer = viewers.watch(1_000_000)?
+        defer moq.Viewer.release(move viewer)
+        moq.Viewer.release(viewer.share())
+        // Whether there is an estimate yet varies, but a slice never exceeds its ceiling.
+        assert (viewer.rate() ?? 0) <= 1_000_000
+        viewer.update(500_000)?
+        assert (viewer.rate() ?? 0) <= 500_000
+        viewers.set_target(.Some(0))?
+        viewers.set_target(.None)?
+        // Past what a PROBE target carries.
+        let too_much: u64 = 1 << 53
+        assert failure_of(try viewers.watch(too_much)) { move v => moq.Viewer.release(move v) } is .Some(.OutOfRange { .. })
+        assert (try viewers.set_target(.Some(too_much))).err() is .Some(.OutOfRange { .. })
+        assert (try viewer.update(too_much)).err() is .Some(.OutOfRange { .. })
+        viewer.cancel()
+        assert viewer.rate() is .None
+        assert (try viewer.update(1)).err() == .Some(.Cancelled)
+    }
+}
+
+/// Write a frame and wait until the peer read it.
+priv fn round_trip(track: moq.TrackProducer, reader: moq.OrderedTrackConsumer, start: u64) needs { moq.Native } fails { moq.Error } {
+    track.write_frame(text_frame("frame $start", key(start)))?
+    assert text_of(reader.read_frame()?) == .Some("frame $start")
+}
+
+@timeout(ms: 30000)
+test "a rate control follows a reservation frame by frame" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = local_server(moq.default_origins())?
+        defer moq.Server.release(move server)
+        let client = once_client()?
+        defer moq.Client.release(move client)
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        defer moq.Session.release(move ours)
+        defer moq.Session.release(move theirs)
+        let origin = ours.publish()
+        defer moq.OriginProducer.release(move origin)
+        let track = track_alone(origin, "live")?
+        defer moq.TrackProducer.release(move track)
+        let found = announced_broadcast(theirs, "live")?
+        defer moq.BroadcastConsumer.release(move found)
+        let reader = found.subscribe_track_ordered("data", .Some(from_start(0)))?
+        defer moq.OrderedTrackConsumer.release(move reader)
+        let demand = track.demand()?
+        defer moq.TrackDemand.release(move demand)
+        let allocator = ours.allocator()
+        defer moq.Allocator.release(move allocator)
+        moq.Allocator.release(allocator.share())
+        let reservation = allocator.reserve(demand, 400_000)
+        defer moq.Reservation.release(move reservation)
+        moq.Reservation.release(reservation.share())
+        let control = moq.RateControl.new(moq.RatePolicy { max_bps: 1_000_000 })
+        defer moq.RateControl.release(move control)
+
+        // No call waits for a grant: a sender asks again with each frame. Loopback carries
+        // far more than the ceiling, so the first grant is all of it.
+        let start: u64 = 0
+        let first = loop {
+            round_trip(track, reader, start)?
+            start += 1
+            if control.update(reservation) is .Some(target) { break target }
+        }
+        assert first == .Enabled(400_000)
+        assert control.target() == first
+        assert reservation.rate() == .Some(400_000)
+        reservation.update(200_000)
+        assert reservation.rate() == .Some(200_000)
+        assert control.update(reservation) == .Some(.Enabled(200_000))
+        reservation.cancel()
+        assert reservation.rate() is .None
+        // With no grant to follow, the sender keeps its rate.
+        assert control.update(reservation) is .None
+        assert control.target() == .Enabled(200_000)
+    }
+}
+
+/// The receive estimate, or a failure where the session has none to give.
+priv fn estimate_of(session: moq.Session) -> moq.BandwidthConsumer needs { moq.Native } fails { moq.Error } {
+    let .Some(estimate) = session.recv_bandwidth() else { fail ended() }
+    estimate
+}
+
+@timeout(ms: 30000)
+test "a receive estimate is watched until it is cancelled or its session ends" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = local_server(moq.default_origins())?
+        defer moq.Server.release(move server)
+        let client = once_client()?
+        defer moq.Client.release(move client)
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        defer moq.Session.release(move ours)
+        defer moq.Session.release(move theirs)
+        let estimate = estimate_of(ours)?
+        defer moq.BandwidthConsumer.release(move estimate)
+        moq.BandwidthConsumer.release(estimate.share())
+        let other = estimate_of(ours)?
+        defer moq.BandwidthConsumer.release(move other)
+        other.cancel()
+        assert (try other.rate_changed()).err() == .Some(.Cancelled)
+        assert other.rate() is .None
+        theirs.cancel(0)
+        assert (try ours.closed()).err() is .Some(_)
+        assert estimate_end(estimate) == .Dropped
+        assert estimate.rate() is .None
+    }
+}
+
+/// Why the estimate stopped changing.
+priv fn estimate_end(estimate: moq.BandwidthConsumer) -> moq.Error needs { moq.Native } {
+    loop {
+        if (try estimate.rate_changed()).err() is .Some(e) { break e.clone() }
+    }
+}
+
+@timeout(ms: 30000)
+test "a client pins the certificate and tunes the connection" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = local_server(moq.default_origins())?
+        defer moq.Server.release(move server)
+        let config = local_client_config()
+        config.tls = moq.ClientTls { trust: .Fingerprints(server.cert_fingerprints()), host_name: .Some("localhost") }
+        config.versions = moq.versions()
+        config.timeout = .Duration(std.time.seconds(10))
+        config.race = .Some(std.time.millis(0))
+        config.resolution_delay = .Some(std.time.millis(0))
+        config.healthy = .Some(std.time.millis(1))
+        config.quic = moq.QuicConfig {
+            max_streams: .Some(64)
+            idle_timeout: .Duration(std.time.seconds(5))
+            ping_interval: .Some(std.time.seconds(1))
+            gso: .Some(false)
+            mtu_discovery: .Some(true)
+            congestion_control: .Some(moq.CongestionControl.cubic())
+            keylog: .Some(false)
+        }
+        config.websocket = .Disabled
+        config.mode = .Redial {
+            backoff: moq.Backoff { max: .Default, timeout: .Some(std.time.millis(0)) }
+            goaway: moq.Handover { redirect: .SameHost }
+            restart: .Redial
+        }
+        let client = moq.Client.new(move config)?
+        defer moq.Client.release(move client)
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        defer moq.Session.release(move ours)
+        defer moq.Session.release(move theirs)
+        assert ours.state().phase == .Connected(moq.versions()[0].clone())
+
+        // Another certificate's fingerprint is refused.
+        let wrong = local_client_config()
+        wrong.tls.trust = .Fingerprints([server.cert_fingerprints()[0].replace("0", "1").replace("a", "b")])
+        wrong.mode = .Once
+        wrong.websocket = .Disabled
+        let stranger = moq.Client.new(move wrong)?
+        defer moq.Client.release(move stranger)
+        let .Some(.Connect { reason }) = dial_failure(stranger, "https://${server.local_addr()}") else { fail ended() }
+        assert reason.contains("fingerprint mismatch")
+    }
+}
+
+priv fn transport_dialed(client: moq.Client, url: str) -> Option<moq.Transport> needs { moq.Native } fails { moq.Error } {
+    let session = client.connect(url)?
+    defer moq.Session.release(move session)
+    session.transport()
+}
+
+@timeout(ms: 30000)
+test "a dial by moqt is raw QUIC" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = local_server(moq.default_origins())?
+        defer moq.Server.release(move server)
+        let client = once_client()?
+        defer moq.Client.release(move client)
+        scope {
+            let accepting = fork { accept_one(server)? }
+            let dialed = try transport_dialed(client, "moqt://${server.local_addr()}")
+            moq.Session.release(move accepting.join()?)
+            assert dialed == .Ok(.Some(.Quic))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "cancelling a client stops its dial" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        // It never accepts, so only the cancel ends the dial.
+        let server = local_server(moq.default_origins())?
+        defer moq.Server.release(move server)
+        let client = local_client()?
+        defer moq.Client.release(move client)
+        let url = "https://${server.local_addr()}"
+        scope {
+            let dialing = fork { dial_failure(client, url) }
+            client.cancel()
+            assert dialing.join_ok() == .Some(.Cancelled)
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a broadcast is consumed by name, with no announcement" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = versioned_server("moq-lite-07")?
+        defer moq.Server.release(move server)
+        let client = once_client()?
+        defer moq.Client.release(move client)
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        defer moq.Session.release(move ours)
+        defer moq.Session.release(move theirs)
+        let origin = theirs.publish()
+        defer moq.OriginProducer.release(move origin)
+        let track = route_named(origin, "direct/live")?
+        defer moq.TrackProducer.release(move track)
+        let direct = ours.consume_broadcast("direct/live")?
+        defer moq.BroadcastConsumer.release(move direct)
+        assert read_track(direct, "data")? == .Some("direct/live")
+
+        ours.cancel(0)
+        ours.closed()?
+        direct.closed()?
+        let late = failure_of(try ours.consume_broadcast("direct/live")) { move b => moq.BroadcastConsumer.release(move b) }
+        assert late == .Some(.Closed)
+    }
+}
+
+@timeout(ms: 30000)
+test "every kind of track crosses the wire" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let server = versioned_server("moq-lite-07")?
+        defer moq.Server.release(move server)
+        let client = once_client()?
+        defer moq.Client.release(move client)
+        let Pair { client: ours, server: theirs } = connect_pair(client, server)?
+        defer moq.Session.release(move ours)
+        defer moq.Session.release(move theirs)
+        let origin = theirs.publish()
+        defer moq.OriginProducer.release(move origin)
+        let route = origin.route("live", moq.RouteOptions { hidden: true })?
+        defer moq.Route.release(move route)
+        let broadcast = route.broadcast()
+        defer moq.BroadcastProducer.release(move broadcast)
+        let info = moq.TrackInfo { max_age: .None, timescale: .Some(1000), compression: .Some(moq.Compression.deflate()) }
+        let track = broadcast.publish_track("data", .Some(info))?
+        defer moq.TrackProducer.release(move track)
+        write_group(track, "old", at_ms(7))?
+        write_group(track, "new", at_ms(8))?
+        let lossy = broadcast.create_datagrams("data", .Some(moq.DatagramInfo { priority: 2, timescale: .Some(1000) }))?
+        defer moq.DatagramProducer.release(move lossy)
+        route.announce()?
+
+        let found = announced_broadcast(ours, "live")?
+        defer moq.BroadcastConsumer.release(move found)
+        assert fetch_texts(found, "data", 7, 1)? == ["old"]
+        let meta = found.subscribe_meta("data", .None)?
+        defer moq.MetaConsumer.release(move meta)
+        let .Some(headers) = meta.recv_group()? else { fail ended() }
+        defer moq.MetaGroup.release(move headers)
+        assert headers.start() == 8
+        assert headers.next_header()? == .Some(moq.FrameHeader { size: 3, timestamp: at_ms(8) })
+        let reader = found.subscribe_track_ordered("data", .Some(from_start(7)))?
+        defer moq.OrderedTrackConsumer.release(move reader)
+        assert reader.info() == info
+        assert text_of(reader.read_frame()?) == .Some("old")
+
+        let datagrams = found.datagrams("data")?
+        defer moq.DatagramConsumer.release(move datagrams)
+        assert datagrams.info()?.timescale == .Some(1000)
+        datagrams.set_priority(9)?
+        assert until_priority(lossy, 9)?
+        lossy.write(datagram("dropped like any packet", at_ms(1)))?
+        assert datagrams.recv()? == .Some(datagram("dropped like any packet", at_ms(1)))
+
+        // A track the publisher let go of unfinished fails at the peer.
+        assert text_of(reader.read_frame()?) == .Some("new")
+        track.close()
+        assert kind_of((try reader.read_frame()).err()) == .Some(.Internal)
+        assert (try read_track(found, "missing")).err() == .Some(.NotFound)
+    }
+}
+
+/// Wait until the peer's priority reaches the publisher.
+priv fn until_priority(track: moq.DatagramProducer, wanted: i8) -> bool needs { moq.Native } fails { moq.Error } {
+    let priority = track.priority()?
+    loop {
+        if priority == .Some(wanted) { return true }
+        priority = track.priority_changed(priority)?
+    }
+}
+
+/// Accept a session that publishes `origin` rather than the server's own.
+priv fn accept_publishing(server: moq.Server, origin: moq.OriginProducer) -> moq.Session needs { moq.Native } fails { moq.Error } {
+    let request = next_session(server)?
+    defer moq.Request.release(move request)
+    request.accept(.Separate { publish: .Some(origin.share()), consume: .None })?
+}
+
+@timeout(ms: 30000)
+test "both ends use the origins they were given" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let usual = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move usual)
+        let shared = route_named(usual, "usual")?
+        defer moq.TrackProducer.release(move shared)
+        let private_origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move private_origin)
+        let secret = route_named(private_origin, "private")?
+        defer moq.TrackProducer.release(move secret)
+        let server = local_server(.Separate { publish: .Some(usual.share()), consume: .None })?
+        defer moq.Server.release(move server)
+
+        let received = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move received)
+        let config = local_client_config().with_origins(.Separate { publish: .None, consume: .Some(received.share()) })
+        let client = moq.Client.new(move config)?
+        defer moq.Client.release(move client)
+        let consumer = received.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        scope {
+            let accepting = fork { accept_publishing(server, private_origin)? }
+            let read = try read_over(client, "https://${server.local_addr()}", consumer, "private")
+            moq.Session.release(move accepting.join()?)
+            assert read? == .Some("private")
+        }
+    }
+}
+
+/// Dial, and read what the peer publishes at `path` through an origin the client was given.
+priv fn read_over(client: moq.Client, url: str, origin: moq.OriginConsumer, path: str) -> Option<str> needs { moq.Native } fails { moq.Error } {
+    let session = client.connect(url)?
+    defer moq.Session.release(move session)
+    // The accept replaced the server's origin, so its route never arrives.
+    assert kind_of(request_failure(origin, "usual")) == .Some(.Unroutable)
+    read_path(origin, path, "data")?
+}

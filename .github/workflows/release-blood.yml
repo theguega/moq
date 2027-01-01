@@ -1,0 +1,93 @@
+name: Release Blood
+
+# Builds the moq Blood package (blood/moq) and publishes its archive to a blood-v<version>
+# GitHub release, with the static moq-ffi archives that it fetches by URL and SHA-256. Those are
+# repacked from the published moq-ffi, so one host writes every target's.
+
+on:
+  push:
+    tags:
+      - "blood-v*"
+  # Dry-run: build and check, publish nothing. Weekly release does not call it, since
+  # main can be ahead of the moq-ffi release it pins (see .github/ffi.md).
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The dev shell pins the Blood toolchain (nix/blood.nix).
+      - uses: ./.github/actions/nix
+
+      # The package version lives in blood/moq/VERSION; a tag that disagrees is a mistake.
+      - name: Check version
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(tr -d '[:space:]' < blood/moq/VERSION)
+          if [[ "$TAG" != "blood-v$version" ]]; then
+            echo "::error::tag $TAG does not match blood/moq/VERSION ($version)"
+            exit 1
+          fi
+
+      - name: Build and package
+        run: nix develop .#ffi --command just blood package --output dist
+
+      - name: Check packaged archive
+        run: |
+          version=$(tr -d '[:space:]' < blood/moq/VERSION)
+          nix develop .#ffi --command just blood check --archive "dist/moq-blood-$version.tar.gz"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: moq-blood
+          path: dist/*
+
+  release:
+    name: Release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - name: Parse version
+        id: parse
+        run: just gh release parse-version blood
+
+      - name: Find previous tag
+        id: prev_tag
+        run: just gh release prev-tag blood
+
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TITLE: "moq-blood v${{ steps.parse.outputs.version }}"
+          RELEASE_PREV_TAG: ${{ steps.prev_tag.outputs.tag }}
+        run: just gh release create artifacts

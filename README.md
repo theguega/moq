@@ -175,7 +175,7 @@ for (let group = await track.recvGroup(); group; group = await track.recvGroup()
 }
 ```
 
-Next: [examples](https://doc.moq.dev/setup/examples), [`@moq/room`](js/room) for multi-party calls, or the [library guide](https://doc.moq.dev/lib/) for Python, Swift, Kotlin, Go, C, and C++.
+Next: [examples](https://doc.moq.dev/setup/examples), [`@moq/room`](js/room) for multi-party calls, or the [library guide](https://doc.moq.dev/lib/) for Python, Swift, Kotlin, Go, C, C++, and Blood.
 
 ## What You Can Build
 
@@ -205,7 +205,7 @@ Ready-to-run binaries and plugins ([docs](https://doc.moq.dev/bin/)):
 
 ### Libraries & Bindings
 
-Two primary implementations (Rust and TypeScript) plus 6 native bindings, all speaking the same wire protocol ([library guide](https://doc.moq.dev/lib/)):
+Two primary implementations (Rust and TypeScript) plus 7 native bindings, all speaking the same wire protocol ([library guide](https://doc.moq.dev/lib/)):
 
 | Layer | Rust ([`rs/`](rs), [docs](https://doc.moq.dev/lib/rs/)) | TypeScript ([`js/`](js), [docs](https://doc.moq.dev/lib/js/)) |
 | --- | --- | --- |
@@ -219,6 +219,7 @@ Two primary implementations (Rust and TypeScript) plus 6 native bindings, all sp
 [Python](py/moq-rs) ([docs](https://doc.moq.dev/lib/py/)) ·
 [C++](cpp/moq) ([docs](https://doc.moq.dev/lib/cpp/)) ·
 [C (`moq-c` / `libmoq`)](c/moq) ([docs](https://doc.moq.dev/lib/c/)) ·
+[Blood](blood/moq) ([docs](https://doc.moq.dev/lib/blood/)) ·
 maintenance-only: [Swift](swift) ([docs](https://doc.moq.dev/lib/swift/)) ·
 [Kotlin](kt) ([docs](https://doc.moq.dev/lib/kt/)) ·
 [Go](go) ([docs](https://doc.moq.dev/lib/go/))

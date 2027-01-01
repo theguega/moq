@@ -98,6 +98,31 @@ cpp-clean:
 cpp-ffi *args:
     python3 {{ quote(justfile_directory() / "sh/cpp/ffi.py") }} "$@"
 
+[working-directory("blood")]
+blood-default:
+    just sdk blood-check
+
+# Build moq-ffi and the package against its bindings, or check an archive, and run its tests.
+[no-cd]
+[positional-arguments]
+blood-check *args:
+    {{ quote(justfile_directory() / "sh/blood/check.sh") }} "$@"
+
+# Apply Blood's lint fixes. Needs the bindings `just blood check` renders.
+blood-fix:
+    blood lint --fix
+
+# Package the Blood sources and their rendered bindings for release.
+[no-cd]
+[positional-arguments]
+blood-package *args:
+    {{ quote(justfile_directory() / "sh/blood/package.sh") }} "$@"
+
+# Remove the rendered bindings, the staged library, and the doc samples.
+[working-directory("blood")]
+blood-clean:
+    rm -rf moq/gen moq/lib samples/gen
+
 [working-directory("go")]
 go-default:
     just sdk go-check

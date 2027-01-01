@@ -264,6 +264,45 @@ inputs = [
 ]
 run = "just cpp check"
 
+[tests.blood]
+tier = "pr"
+paths = [
+    "sdk/",
+    "workspace.blood",
+    "blood/",
+    "test/interop/clients/blood/",
+    "sh/blood/",
+    "cpp/moq/FFI_VERSION",
+    "doc/lib/blood/",
+    "doc/lib/samples.sh",
+]
+inputs = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "rs/hang/",
+    "rs/kio/",
+    "rs/kio/macros/",
+    "rs/kixel-net/",
+    "rs/kongest/",
+    "rs/kuic/",
+    "rs/kuic-sock/",
+    "rs/moq-audio/",
+    "rs/moq-crypto/",
+    "rs/moq-ffi/",
+    "rs/moq-json/",
+    "rs/moq-msf/",
+    "rs/moq-mux/",
+    "rs/moq-net/",
+    "rs/moq-tokio/",
+    "rs/moq-video/",
+    "rs/qmux/",
+    "rs/uniffi-bindgen/",
+    "rs/libmoq/native-libs/",
+]
+run = "just blood check"
+
 # Native bindings all consume this exact normal/build dependency closure of
 # moq-ffi. sh/quest-tasks.test.py derives the closure from cargo metadata and
 # fails when a new workspace dependency is omitted here.

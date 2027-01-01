@@ -27,7 +27,7 @@ DOMAINS = {
         "biome": ["biome"],
         "dead_code": ["dead_code"],
     },
-    "sh/dispatch.d/ffi.sh": {"go": ["go"], "c": ["c"], "cpp": ["cpp"], "py": ["py"], "kt": ["kt"]},
+    "sh/dispatch.d/ffi.sh": {"go": ["go"], "c": ["c"], "cpp": ["cpp"], "blood": ["blood"], "py": ["py"], "kt": ["kt"]},
     "sh/dispatch.d/rattle.sh": {
         "rattle": ["rattle"],
         # Dispatch names the tasks a diff reaches; test_each_miri_task_reads_its_harness holds them.
@@ -250,7 +250,7 @@ class QuestTasksTest(unittest.TestCase):
                 for dependency in packages[name]["dependencies"]
                 if dependency["name"] in packages and dependency.get("kind") != "dev"
             )
-        for task in ("go", "c", "cpp", "py", "kt"):
+        for task in ("go", "c", "cpp", "blood", "py", "kt"):
             with self.subTest(task=task):
                 self.assertNotIn("rs/", self.tests[task].get("inputs", []))
                 for name in closure:

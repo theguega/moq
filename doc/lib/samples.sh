@@ -6,13 +6,16 @@ set -euo pipefail
 # documentation against its wrapper. A fence whose info string carries `ignore`
 # (```kotlin ignore) is skipped: build manifests, not code.
 #
+# A Blood fence marked `program` (```blood program) is a whole file's worth of definitions, which
+# nest in no function, so it is printed as it stands.
+#
 # Inputs a sample leaves undefined (`opus_init_bytes`, `pts`) come from a prelude
 # the caller compiles alongside. Imports are hoisted above the functions, where
 # Go, Kotlin, Swift, C, and C++ require them.
 #
-# Usage: samples.sh python|kotlin|swift|c|cpp|go FILE...
+# Usage: samples.sh python|kotlin|swift|c|cpp|go|blood FILE...
 
-lang="${1:?usage: samples.sh python|kotlin|swift|c|cpp|go FILE...}"
+lang="${1:?usage: samples.sh python|kotlin|swift|c|cpp|go|blood FILE...}"
 shift
 
 awk -v lang="$lang" '
@@ -24,6 +27,10 @@ BEGIN {
 	else if (lang == "go") { hoist = "^import "; opener = "func docSample%d() {"; closer = "}\n" }
 	else if (lang == "c") { hoist = "^#include "; opener = "static int doc_sample_%d(void) {"; closer = "    return 0;\n}\n" }
 	else if (lang == "cpp") { hoist = "^#include "; opener = "[[maybe_unused]] static void doc_sample_%d() {"; closer = "}\n" }
+	else if (lang == "blood") {
+		opener = "fn doc_sample_%d() needs { moq.Native } fails { moq.Error } {"
+		closer = "}\n"; indent = "    "
+	}
 	else { print "samples.sh: unknown language " lang > "/dev/stderr"; exit 2 }
 	comment = (lang == "python") ? "#" : "//"
 }
@@ -31,16 +38,17 @@ FNR == 1 { inside = 0; import_block = 0 }
 !inside && $0 ~ ("^```" lang "([ \t]|$)") {
 	inside = 1
 	skip = ($0 ~ /[ \t]ignore([ \t]|$)/)
+	whole = (lang == "blood" && $0 ~ /[ \t]program([ \t]|$)/)
 	if (!skip) {
 		n++
 		body[++nbody] = sprintf("%s %s:%d", comment, FILENAME, FNR)
-		body[++nbody] = sprintf(opener, n)
+		if (!whole) body[++nbody] = sprintf(opener, n)
 	}
 	next
 }
 inside && /^```/ {
 	inside = 0; import_block = 0
-	if (!skip) body[++nbody] = closer
+	if (!skip) body[++nbody] = whole ? "" : closer
 	next
 }
 inside && !skip {
@@ -52,11 +60,12 @@ inside && !skip {
 		$0 = "import " $0
 	}
 	if (hoist != "" && $0 ~ hoist) { if (!($0 in seen)) { seen[$0] = 1; imports[++nimports] = $0 } }
-	else body[++nbody] = ($0 == "") ? "" : indent $0
+	else body[++nbody] = ($0 == "") ? "" : (whole ? "" : indent) $0
 }
 END {
 	if (n == 0) { print "samples.sh: no " lang " samples found" > "/dev/stderr"; exit 1 }
 	if (lang == "go") print "package docs\n"
+	if (lang == "blood") print "namespace samples\n"
 	for (i = 1; i <= nimports; i++) print imports[i]
 	print ""
 	for (i = 1; i <= nbody; i++) print body[i]

@@ -28,6 +28,7 @@ if [[ "${1:-}" == --changed ]]; then
                 break
                 ;;
             cpp/* | test/interop/clients/cpp/*) client=cpp ;;
+            workspace.blood | blood/* | test/interop/clients/blood/*) client=blood ;;
             js/watch/* | js/publish/* | js/browser/src/ui/* | js/browser/src/video/* | test/interop/clients/js/*) client=js ;;
             rs/libmoq/* | test/interop/clients/c/*) client=c ;;
             rs/moq-gst/*) client=gst ;;

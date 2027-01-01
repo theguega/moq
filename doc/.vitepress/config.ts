@@ -222,6 +222,7 @@ export default defineConfig({
 					{ text: "Python", link: "/lib/py/" },
 					{ text: "C++", link: "/lib/cpp/" },
 					{ text: "C", link: "/lib/c/" },
+					{ text: "Blood", link: "/lib/blood/" },
 					{ text: "Swift (maintenance)", link: "/lib/swift/" },
 					{ text: "Kotlin (maintenance)", link: "/lib/kt/" },
 					{ text: "Go (maintenance)", link: "/lib/go/" },
@@ -397,6 +398,7 @@ export default defineConfig({
 						{ text: "Python", link: "/lib/py/" },
 						{ text: "C++", link: "/lib/cpp/" },
 						{ text: "C", link: "/lib/c/" },
+						{ text: "Blood", link: "/lib/blood/" },
 						{
 							text: "Maintenance-only bindings",
 							collapsed: true,
@@ -461,6 +463,8 @@ export default defineConfig({
 
 	markdown: {
 		theme: codeTheme,
+		// Shiki has no Blood grammar, and Rust's is the closest it has.
+		languageAlias: { blood: "rust" },
 		lineNumbers: true,
 	},
 

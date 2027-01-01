@@ -8371,7 +8371,11 @@ dependencies = [
 name = "uniffi-bindgen"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "camino",
+ "heck",
  "uniffi 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00)",
+ "uniffi_bindgen 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00)",
  "workspace-hack",
 ]
 

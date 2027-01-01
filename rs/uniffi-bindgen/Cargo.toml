@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors = ["Luke Curley"]
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Generate the Kotlin, Swift, and Python bindings from the moq-ffi cdylib via UniFFI. A separate package so a library build of moq-ffi never compiles the bindgen and its dependencies."
+description = "Generate the Kotlin, Swift, Python, and Blood bindings from the moq-ffi cdylib via UniFFI. A separate package so a library build of moq-ffi never compiles the bindgen and its dependencies."
 
 [[bin]]
 name = "uniffi-bindgen"
@@ -17,13 +17,26 @@ path = "src/main.rs"
 required-features = ["cli"]
 test = false
 
+# The Blood backend, which UniFFI does not ship. `just blood check` covers it by compiling and
+# running everything it renders.
+[[bin]]
+name = "uniffi-bindgen-blood"
+path = "src/blood/main.rs"
+required-features = ["blood"]
+test = false
+
 [features]
 cli = ["dep:uniffi"]
+blood = ["dep:anyhow", "dep:camino", "dep:heck", "dep:uniffi_bindgen"]
 
 [dependencies]
+anyhow = { workspace = true, optional = true }
+camino = { version = "1", optional = true }
+heck = { version = "0.5", optional = true }
 # Generator-only fork of UniFFI 0.32.2. moq-ffi stays on crates.io so its
 # published package has no git dependencies.
 uniffi = { git = "https://github.com/kixelated/uniffi-rs", rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00", features = ["cli"], optional = true }
+uniffi_bindgen = { git = "https://github.com/kixelated/uniffi-rs", rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00", default-features = false, optional = true }
 
 [dev-dependencies]
 workspace-hack = { path = "../workspace-hack" }

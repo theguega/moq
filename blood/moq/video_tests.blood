@@ -1,0 +1,696 @@
+namespace moq.video
+
+/// Something the test needs was not there.
+@derive(Copy)
+struct Missing {}
+
+priv fn some<T: ?Discard>(move found: Option<T>) -> T fails { Missing } {
+    let .Some(value) = move found else { fail Missing {} }
+    value
+}
+
+priv fn us(value: u64) -> moq.Timestamp { moq.Timestamp { value, scale: .Some(1_000_000) } }
+
+/// When the `index`th picture shows, at 25 per second.
+priv fn at(index: u64) -> moq.Timestamp { us(index * 40_000) }
+
+/// Every group a track still holds, so a late reader loses nothing.
+priv fn backlog() -> moq.video.DecoderOutput { moq.video.DecoderOutput { delay: .Some(moq.Delay { min: .None, max: .None }) } }
+
+const WIDTH: u64 = 128
+const HEIGHT: u64 = 96
+
+priv fn camera(format: moq.video.PixelFormat) -> moq.video.EncoderInput {
+    moq.video.EncoderInput { format, width: WIDTH.to_u32(), height: HEIGHT.to_u32(), framerate: moq.video.FrameRate { numerator: 25, denominator: 1 } }
+}
+
+/// H.264 from the software encoder, which every host has.
+priv fn h264() -> moq.video.EncoderOutput { moq.video.EncoderOutput { codec: moq.video.Codec.h264(), bitrate: .Some(1_000_000), backend: .Some(.Software) } }
+
+/// A gradient in every plane, brighter with each `index`.
+priv fn i420(index: u64) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(WIDTH * HEIGHT * 3 / 2)
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH { out.push((40 + (x + y) / 2 + index * 4).to_u8()) }
+    }
+    for y in 0..HEIGHT / 2 {
+        for x in 0..WIDTH / 2 { out.push((90 + x).to_u8()) }
+    }
+    for y in 0..HEIGHT / 2 {
+        for x in 0..WIDTH / 2 { out.push((180 - y).to_u8()) }
+    }
+    out
+}
+
+/// Red rising to the right, green rising downward, over a constant blue.
+priv fn rgba() -> Vec<u8> {
+    let out = Vec.with_capacity_u8(WIDTH * HEIGHT * 4)
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH { out.push_bytes([(50 + x).to_u8(), (60 + y).to_u8(), 100, 255]) }
+    }
+    out
+}
+
+/// The mean difference between two pictures, or none where their sizes differ.
+priv fn distance(left: [u8], right: [u8]) -> Option<f64> {
+    if left.len() != right.len() { return .None }
+    let total = 0u64
+    for i in 0..left.len() { total += if left[i] > right[i] { left[i] - right[i] } else { right[i] - left[i] }.to_u64() }
+    .Some(total.to_f64() / left.len().to_f64())
+}
+
+/// Whether `decoded` is `picture` but for what compression costs.
+priv fn resembles(decoded: [u8], picture: [u8]) -> bool {
+    let .Some(off) = distance(decoded, picture) else { return false }
+    off < 3.0
+}
+
+priv fn catalog(source: moq.BroadcastConsumer) -> moq.media.Catalog needs { moq.Native } fails { moq.Error, Missing } {
+    let reader = moq.media.CatalogConsumer.subscribe(source, std.time.millis(0))?
+    defer moq.media.CatalogConsumer.release(move reader)
+    some(reader.next()?)?
+}
+
+/// A software camera fed I420 on the track `cam`.
+priv fn open(broadcast: moq.BroadcastProducer) -> moq.video.Producer needs { moq.Native } fails { moq.Error } {
+    let listing = moq.media.CatalogProducer.new(broadcast)?
+    defer moq.media.CatalogProducer.release(move listing)
+    moq.video.Producer.open(listing, moq.video.ProducerOptions { input: camera(moq.video.PixelFormat.i420()), output: h264(), track: .Some("cam") })?
+}
+
+priv fn watch(source: moq.BroadcastConsumer, move output: moq.video.DecoderOutput) -> moq.video.Consumer needs { moq.Native } fails { moq.Error, Missing } {
+    let .Some(rendition) = catalog(source)?.video.get_view("cam") else { fail Missing {} }
+    moq.video.Consumer.subscribe(source, moq.video.TrackConfig { id: "cam", rendition: rendition.to_owned(), output })?
+}
+
+priv fn until_wanted(producer: moq.video.Producer) needs { moq.Native } fails { moq.Error } {
+    let demand = producer.demand()?
+    defer moq.TrackDemand.release(move demand)
+    while !demand.wanted() { demand.wanted_changed()? }
+}
+
+priv fn film(producer: moq.video.Producer, from: u64, to: u64) needs { moq.Native } fails { moq.Error } {
+    for i in from..to { producer.write(moq.video.Frame { timestamp: at(i), data: i420(i) })? }
+}
+
+/// The next read, which must be a picture.
+priv fn picture(reader: moq.video.Consumer) -> moq.video.DecodedFrame needs { moq.Native } fails { moq.Error, Missing } {
+    match move some(reader.next()?)? {
+        .Frame { frame } => frame
+        .Gap { .. } | .End { .. } | .Unknown => fail Missing {}
+    }
+}
+
+/// `read` in a word, checking that the picture at `at(i)` is the `i`th.
+priv fn describe(move read: moq.video.Read) -> str needs { moq.Native } fails { moq.Error } {
+    match move read {
+        .Frame { frame } => {
+            defer moq.video.DecodedFrame.release(move frame)
+            let time = frame.timestamp().value
+            let same = resembles(frame.pixels(moq.video.PixelFormat.i420())?, i420(time / 40_000))
+            "$time${if same { "" } else { " wrong" }}"
+        }
+        .Gap { timestamp, duration } => "gap@${timestamp.value}+${duration.ns / 1000}"
+        .End { end } => "end@${end.value}"
+        .Unknown => "unknown"
+    }
+}
+
+/// Every read until the track ends.
+priv fn screen(reader: moq.video.Consumer) -> Vec<str> needs { moq.Native } fails { moq.Error } {
+    let lines: Vec<str> = []
+    while true {
+        let .Some(read) = reader.next()? else { break }
+        lines.push(describe(move read)?)
+    }
+    lines
+}
+
+/// Every access unit the encoder has ready.
+priv fn ready(encoder: moq.video.Encoder) -> Vec<moq.video.Packet> needs { moq.Native } fails { moq.Error } {
+    let out: Vec<moq.video.Packet> = []
+    while true {
+        let .Some(packet) = encoder.receive()? else { break }
+        out.push(packet)
+    }
+    out
+}
+
+/// Whether the first parameter set of `packet` signals `range`, `primaries`, `transfer`, and
+/// `matrix` (H.264 Annex E): a bit, a set bit, and three bytes, at no fixed alignment.
+priv fn signals(packet: [u8], range: u64, primaries: u64, transfer: u64, matrix: u64) -> bool {
+    let wanted = range << 25 | 1 << 24 | primaries << 16 | transfer << 8 | matrix
+    let (window, seen, zeros) = (0u64, 0u64, 0u64)
+    for byte in packet[..64] {
+        // An emulation prevention byte is not data.
+        if zeros >= 2 && byte == 3 {
+            zeros = 0
+            continue
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 }
+        for bit in 0..8 {
+            window = (window << 1 | (byte.to_u64() >> (7 - bit) & 1)) & 0x3ff_ffff
+            seen += 1
+            if seen >= 26 && window == wanted { return true }
+        }
+    }
+    false
+}
+
+/// The refusal of a call that makes a handle, released if it made one after all.
+priv fn refused<T: ?Discard>(move made: Result<T, moq.Error>, release: (move T) -> ()) -> Option<moq.Error> {
+    match move made {
+        .Ok(handle) => {
+            release(move handle)
+            .None
+        }
+        .Err(error) => .Some(error)
+    }
+}
+
+/// Whether `producer` holds a share of a session's bandwidth.
+priv fn claims(producer: moq.video.Producer) -> bool needs { moq.Native } {
+    let .Some(reservation) = producer.reservation() else { return false }
+    reservation.release()
+    true
+}
+
+test "codecs and pixel formats are named values" {
+    provide { moq.Native } {
+        let codecs = [moq.video.Codec.av1(), moq.video.Codec.h264(), moq.video.Codec.h265()]
+        assert codecs.map { c => c.name() } == ["av1", "h264", "h265"]
+        assert codecs.map { c => "$c" } == ["Codec.av1", "Codec.h264", "Codec.h265"]
+        for i in 0..3 {
+            for j in 0..3 { assert (codecs[i] == codecs[j]) == (i == j) }
+        }
+        let (planar, packed) = (moq.video.PixelFormat.i420(), moq.video.PixelFormat.rgba())
+        assert planar.name() == "i420" && packed.name() == "rgba"
+        assert planar == moq.video.PixelFormat.i420() && planar != packed
+        assert "$planar $packed" == "PixelFormat.i420 PixelFormat.rgba"
+    }
+}
+
+@timeout(ms: 60_000)
+test "an encoder's units decode to the pictures it was given" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let encoder = moq.video.Encoder.open(camera(moq.video.PixelFormat.i420()), h264())?
+        defer moq.video.Encoder.release(move encoder)
+        assert encoder.name()? == "openh264"
+        let applied = encoder.applied()?
+        assert applied.preset == .Some(.LowLatency) && applied.cut && applied.frame_drops == .Allowed
+        assert applied.controls.len() > 0
+        assert encoder.receive()? == .None
+        let units: Vec<moq.video.Packet> = []
+        for i in 0..6 {
+            if i == 4 { encoder.cut()? }
+            if i == 5 { encoder.set_bitrate(500_000)? }
+            encoder.encode(moq.video.Frame { timestamp: at(i), data: i420(i) })?
+            units.append_cloned(ready(encoder)?)
+        }
+        encoder.flush()?
+        units.append_cloned(ready(encoder)?)
+        assert units.map { u => u.timestamp } == Vec.from_fn(6) { i => at(i) }
+        assert units.map { u => u.keyframe } == [true, false, false, false, true, false]
+        // A flush leaves it open.
+        encoder.encode(moq.video.Frame { timestamp: at(6), data: i420(6) })?
+        encoder.close()
+        encoder.close()
+        assert (try encoder.encode(moq.video.Frame { timestamp: at(7), data: i420(7) })) == .Err(.Closed)
+        assert (try encoder.receive()) == .Err(.Closed)
+        assert (try encoder.flush()) == .Err(.Closed)
+        assert (try encoder.cut()) == .Err(.Closed)
+        assert (try encoder.name()) == .Err(.Closed)
+        assert (try encoder.applied()) == .Err(.Closed)
+        assert (try encoder.set_bitrate(1)) == .Err(.Closed)
+
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let media = moq.media.TrackProducer.video(broadcast, .Named(.Some("cam")), moq.media.VideoInit { format: moq.media.VideoFormat.h264(), data: [] })?
+        defer moq.media.TrackProducer.release(move media)
+        for unit in units { media.write_frame(moq.Frame { payload: unit.data.clone(), timestamp: unit.timestamp })? }
+        media.finish(.Some(at(6)))?
+        let config = catalog(source)?.video.get("cam")?
+        assert config.coded == .Some(moq.media.Dimensions { width: 128, height: 96 })
+        let reader = watch(source, backlog())?
+        defer moq.video.Consumer.release(move reader)
+        assert screen(reader)? == ["0", "40000", "80000", "120000", "160000", "200000"]
+    }
+}
+
+@timeout(ms: 60_000)
+test "an encoder signals its colors and the preset it took" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let cases: Vec<(moq.video.Color, u64, u64, u64, u64)> = [
+            (moq.video.Color { matrix: .Bt601, range: .Limited, primaries: .Smpte170m, transfer: .Bt709 }, 0, 6, 1, 6),
+            (moq.video.Color { matrix: .Bt601, range: .Full, primaries: .Bt470bg, transfer: .Bt709 }, 1, 5, 1, 6),
+            (moq.video.Color { matrix: .Bt709, range: .Limited, primaries: .Bt709, transfer: .Hlg }, 0, 1, 18, 1),
+            (moq.video.Color { matrix: .Bt2020, range: .Full, primaries: .Bt2020, transfer: .Pq }, 1, 9, 16, 9),
+        ]
+        for (color, range, primaries, transfer, matrix) in cases {
+            let input = camera(moq.video.PixelFormat.rgba())
+            input.color = .Some(color)
+            let encoder = moq.video.Encoder.open(input, h264())?
+            defer moq.video.Encoder.release(move encoder)
+            encoder.encode(moq.video.Frame { timestamp: at(0), data: rgba() })?
+            encoder.flush()?
+            assert signals(ready(encoder)?[0].data, range, primaries, transfer, matrix)
+        }
+        // OpenH264 has nothing above balanced.
+        let presets: Vec<(moq.video.Preset, moq.video.Preset)> = [(.LowLatency, .LowLatency), (.Balanced, .Balanced), (.Quality, .Balanced)]
+        for (asked, taken) in presets {
+            let output = h264()
+            output.preset = .Some(asked)
+            output.backend = .Some(.Named { name: "openh264" })
+            let encoder = moq.video.Encoder.open(camera(moq.video.PixelFormat.i420()), output)?
+            defer moq.video.Encoder.release(move encoder)
+            assert encoder.applied()?.preset == .Some(taken)
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a join interval places the keyframes" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let output = h264()
+        output.join = .Some(std.time.millis(120))
+        let encoder = moq.video.Encoder.open(camera(moq.video.PixelFormat.i420()), output)?
+        defer moq.video.Encoder.release(move encoder)
+        for i in 0..7 { encoder.encode(moq.video.Frame { timestamp: at(i), data: i420(i) })? }
+        encoder.flush()?
+        assert ready(encoder)?.map { u => u.keyframe } == [true, false, false, true, false, false, true]
+    }
+}
+
+@timeout(ms: 60_000)
+test "an encoder refuses what it cannot open or encode" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let odd = camera(moq.video.PixelFormat.i420())
+        odd.width = 127
+        let still = camera(moq.video.PixelFormat.i420())
+        still.framerate = moq.video.FrameRate { numerator: 0, denominator: 1 }
+        for input in [odd, still] {
+            let error = refused(try moq.video.Encoder.open(input, h264())) { move e => e.release() }
+            assert error is .Some(moq.Error.Video { .. })
+        }
+        let input = camera(moq.video.PixelFormat.i420())
+        let hevc = h264()
+        hevc.codec = moq.video.Codec.h265()
+        let absent = h264()
+        absent.backend = .Some(.Named { name: "abacus" })
+        let endless = h264()
+        endless.join = .Some(std.time.millis(0))
+        let unnamed = h264()
+        unnamed.preset = .Some(.Unknown)
+        for output in [move hevc, move absent, move endless] {
+            let error = refused(try moq.video.Encoder.open(input, output)) { move e => e.release() }
+            assert error is .Some(moq.Error.Video { .. })
+        }
+        assert refused(try moq.video.Encoder.open(input, unnamed)) { move e => e.release() } is .Some(moq.Error.UnsupportedConfig { .. })
+        let encoder = moq.video.Encoder.open(input, h264())?
+        defer moq.video.Encoder.release(move encoder)
+        let wrong: Vec<Vec<u8>> = [[], rgba()]
+        for data in wrong {
+            assert (try encoder.encode(moq.video.Frame { timestamp: at(0), data: data.clone() })) is .Err(moq.Error.Video { .. })
+        }
+        // OpenH264 keeps to the rate it opened at.
+        assert (try encoder.set_bitrate(2_000_000)) is .Err(moq.Error.UnsupportedConfig { .. })
+        encoder.encode(moq.video.Frame { timestamp: at(0), data: i420(0) })?
+    }
+}
+
+@timeout(ms: 60_000)
+test "a camera reaches its viewer picture for picture" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let producer = open(broadcast)?
+        defer moq.video.Producer.release(move producer)
+        // A claim needs a session's allocator.
+        assert !claims(producer)
+        assert producer.name()? == .Some("openh264")
+        assert some(producer.applied()?)?.preset == .Some(.LowLatency)
+        // Written for nobody, it closes the encoder.
+        film(producer, 0, 1)?
+        assert producer.name()? == .None
+        assert producer.applied()? == .None
+
+        let listed = catalog(source)?.video.get("cam")?
+        assert listed.coded == .Some(moq.media.Dimensions { width: 128, height: 96 })
+        assert listed.framerate == .Some(25.0)
+        let reader = watch(source, backlog())?
+        defer moq.video.Consumer.release(move reader)
+        until_wanted(producer)?
+        film(producer, 1, 4)?
+        assert producer.name()? == .Some("openh264")
+        producer.set_bitrate(800_000)?
+        producer.cut()?
+        film(producer, 4, 6)?
+        producer.finish(.Some(at(6)))?
+        assert screen(reader)? == ["40000", "80000", "120000", "160000", "200000"]
+        assert catalog(source)?.video.get("cam")?.end == .Some(240)
+
+        assert (try film(producer, 6, 7)) == .Err(.Closed)
+        assert (try producer.finish()) == .Err(.Closed)
+        assert (try producer.cut()) == .Err(.Closed)
+        assert (try producer.name()) == .Err(.Closed)
+        assert (try producer.applied()) == .Err(.Closed)
+        assert (try producer.set_bitrate(1)) == .Err(.Closed)
+        assert refused(try producer.demand()) { move d => d.release() } == .Some(moq.Error.Closed)
+    }
+}
+
+@timeout(ms: 60_000)
+test "a decoded frame converts on demand and outlives its reader" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let listing = moq.media.CatalogProducer.new(broadcast)?
+        defer moq.media.CatalogProducer.release(move listing)
+        let output = h264()
+        output.bitrate = .Some(4_000_000)
+        let producer = moq.video.Producer.open(listing, moq.video.ProducerOptions { input: camera(moq.video.PixelFormat.rgba()), output, track: .Some("cam") })?
+        defer moq.video.Producer.release(move producer)
+        let software = backlog()
+        software.backend = .Some(.Named { name: "kodecs-h264" })
+        software.resize = .Some(moq.media.Dimensions { width: 64, height: 48 })
+        let reader = watch(source, software)?
+        defer moq.video.Consumer.release(move reader)
+        until_wanted(producer)?
+        for i in 0..3 { producer.write(moq.video.Frame { timestamp: at(i), data: rgba() })? }
+        let frame = picture(reader)?
+        defer moq.video.DecodedFrame.release(move frame)
+        // Passed over unread.
+        some(reader.next()?)?.release()
+        reader.cancel()
+        assert (try screen(reader)) == .Err(.Cancelled)
+        producer.close()
+        producer.close()
+        assert (try producer.write(moq.video.Frame { timestamp: at(3), data: rgba() })) == .Err(.Closed)
+
+        // The software decoder ignores the resize.
+        assert frame.width() == 128 && frame.height() == 96
+        assert frame.timestamp() == us(0)
+        assert frame.surface()? == .None
+        let packed = frame.pixels(moq.video.PixelFormat.rgba())?
+        assert resembles(packed, rgba())
+        let planar = frame.pixels(moq.video.PixelFormat.i420())?
+        assert planar.len() == WIDTH * HEIGHT * 3 / 2
+        assert frame.pixels(moq.video.PixelFormat.i420())? == planar
+        let held = frame.share()
+        defer moq.video.DecodedFrame.release(move held)
+        frame.close()
+        frame.close()
+        assert (try held.pixels(moq.video.PixelFormat.i420())) == .Err(.Closed)
+        assert (try held.surface()) == .Err(.Closed)
+        assert held.width() == 128
+    }
+}
+
+@timeout(ms: 60_000)
+test "a viewer holds the delay it was given" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let producer = open(broadcast)?
+        defer moq.video.Producer.release(move producer)
+        for delay in [std.time.millis(0), std.time.nanos(1_500_000), std.time.millis(80)] {
+            let reader = watch(source, moq.video.DecoderOutput { delay: .Some(moq.Delay { min: .Some(delay), max: .None }), estimate: false })?
+            defer moq.video.Consumer.release(move reader)
+            assert reader.delay() == delay
+        }
+        let estimating = watch(source, moq.video.DecoderOutput { delay: .Some(moq.Delay { min: .Some(std.time.millis(90)), max: .None }) })?
+        defer moq.video.Consumer.release(move estimating)
+        assert estimating.delay() >= std.time.millis(90)
+    }
+}
+
+@timeout(ms: 60_000)
+test "a late viewer starts where it asks" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let producer = open(broadcast)?
+        defer moq.video.Producer.release(move producer)
+        let keeping = source.subscribe_track("cam", .None)?
+        defer moq.TrackConsumer.release(move keeping)
+        until_wanted(producer)?
+        film(producer, 0, 3)?
+        producer.cut()?
+        film(producer, 3, 5)?
+        let starts: Vec<(moq.media.DecodeStart, u64)> = [(.Oldest, 0), (.Latest, 120_000)]
+        for (start, expected) in starts {
+            let output = moq.video.DecoderOutput { start: .Some(start), delay: .Some(moq.Delay { min: .Some(std.time.millis(0)), max: .Some(std.time.seconds(30)) }) }
+            let reader = watch(source, output)?
+            defer moq.video.Consumer.release(move reader)
+            let first = picture(reader)?
+            defer moq.video.DecodedFrame.release(move first)
+            assert first.timestamp() == us(expected)
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a viewer hears of media that never came" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let encoder = moq.video.Encoder.open(camera(moq.video.PixelFormat.i420()), h264())?
+        defer moq.video.Encoder.release(move encoder)
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let track = broadcast.publish_track("cam", .Some(moq.TrackInfo { max_age: .None, timescale: .Some(1_000_000) }))?
+        defer moq.TrackProducer.release(move track)
+        let rendition = moq.media.Video { codec: "avc3.42c01f", description: .None, coded: .None, display_aspect: .None, bitrate: .None, framerate: .None, container: .Legacy }
+        // The default delay, which waits for nothing lost.
+        let reader = moq.video.Consumer.subscribe(source, moq.video.TrackConfig { id: "cam", rendition })?
+        defer moq.video.Consumer.release(move reader)
+        // Groups created here leave the keys between them owed: a break, not a skip.
+        let requests = track.requests()?
+        defer moq.TrackRequests.release(move requests)
+        let lines: Vec<str> = []
+        for i in 0..3 {
+            encoder.cut()?
+            encoder.encode(moq.video.Frame { timestamp: at(i), data: i420(i) })?
+            encoder.flush()?
+            let unit = ready(encoder)?[0].data.clone()
+            // An empty frame ends the encoder's media.
+            let payload = if i == 1 { Vec.new<u8>() } else { move unit }
+            let group = requests.create_group(moq.Frame { payload: legacy(i * 40_000, payload), timestamp: at(i) })?
+            defer moq.GroupProducer.release(move group)
+            group.finish()?
+            lines.push(describe(some(reader.next()?)?)?)
+            if i == 1 { lines.push(describe(some(reader.next()?)?)?) }
+        }
+        track.finish()?
+        lines.append_move(screen(reader)?)
+        assert lines == ["0", "gap@0+40000", "end@40000", "gap@40000+40000", "80000"]
+    }
+}
+
+/// A legacy frame: a QUIC varint timestamp in microseconds, then the payload.
+priv fn legacy(at: u64, payload: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_u32_be((at | 0x8000_0000).to_u32())
+    out.push_bytes(payload)
+    out
+}
+
+@timeout(ms: 60_000)
+test "a viewer refuses what it cannot decode" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let producer = open(broadcast)?
+        defer moq.video.Producer.release(move producer)
+        let good = catalog(source)?.video.get("cam")?
+        let odd = good.clone()
+        odd.codec = "cinepak"
+        let malformed = good.clone()
+        malformed.codec = "avc1.42c01f"
+        malformed.description = .Some([1, 0x42, 0, 0x1e])
+        for rendition in [move odd, move malformed] {
+            let error = refused(try moq.video.Consumer.subscribe(source, moq.video.TrackConfig { id: "cam", rendition: rendition.clone() })) { move c => c.release() }
+            assert error is .Some(moq.Error.UnsupportedConfig { .. })
+        }
+        let hidden = good.clone()
+        hidden.enabled = false
+        assert refused(try moq.video.Consumer.subscribe(source, moq.video.TrackConfig { id: "cam", rendition: hidden })) { move c => c.release() } == .Some(moq.Error.NotFound)
+        let absent = moq.video.DecoderOutput { backend: .Some(.Named { name: "abacus" }) }
+        assert refused(try moq.video.Consumer.subscribe(source, moq.video.TrackConfig { id: "cam", rendition: good.clone(), output: absent })) { move c => c.release() } is .Some(moq.Error.Video { .. })
+        if std.os.target() == .Linux {
+            let surface = moq.video.DecoderOutput { surface: true }
+            assert refused(try moq.video.Consumer.subscribe(source, moq.video.TrackConfig { id: "cam", rendition: good, output: surface })) { move c => c.release() } == .Some(moq.Error.Unsupported)
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a camera refuses what it cannot publish" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let producer = open(broadcast)?
+        defer moq.video.Producer.release(move producer)
+        let reader = watch(source, backlog())?
+        defer moq.video.Consumer.release(move reader)
+        until_wanted(producer)?
+        assert (try producer.write(moq.video.Frame { timestamp: at(0), data: rgba() })) is .Err(moq.Error.Video { .. })
+        film(producer, 0, 2)?
+        // An end without a scale leaves the track open; one its last picture reaches does not.
+        assert (try producer.finish(.Some(moq.Timestamp { value: 80, scale: .None }))) is .Err(moq.Error.Invalid { .. })
+        film(producer, 2, 3)?
+        assert (try producer.finish(.Some(at(2)))) is .Err(moq.Error.Invalid { .. })
+        assert !catalog(source)?.video.contains("cam")
+
+        // Refused before anything is listed.
+        let listing = moq.media.CatalogProducer.new(broadcast)?
+        defer moq.media.CatalogProducer.release(move listing)
+        let output = h264()
+        output.codec = moq.video.Codec.av1()
+        let options = moq.video.ProducerOptions { input: camera(moq.video.PixelFormat.i420()), output, track: .Some("av1") }
+        assert refused(try moq.video.Producer.open(listing, move options)) { move p => p.release() } is .Some(moq.Error.Video { .. })
+        assert !catalog(source)?.video.contains("av1")
+    }
+}
+
+/// Serve the next request with a camera that films three pictures.
+priv fn serve_camera(broadcast: moq.BroadcastProducer, requests: moq.BroadcastRequests) needs { moq.Native } fails { moq.Error } {
+    let .Some(request) = requests.requested_track()? else { fail moq.Error.Internal("nobody asked") }
+    defer moq.TrackRequest.release(move request)
+    let listing = moq.media.CatalogProducer.new(broadcast)?
+    defer moq.media.CatalogProducer.release(move listing)
+    let producer = moq.video.Producer.requested(listing, request, moq.video.ProducerOptions { input: camera(moq.video.PixelFormat.i420()), output: h264() })?
+    defer moq.video.Producer.release(move producer)
+    until_wanted(producer)?
+    film(producer, 0, 3)?
+    producer.finish(.Some(at(3)))?
+}
+
+@timeout(ms: 60_000)
+test "a subscriber's request turns the camera on" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let requests = broadcast.requests()?
+        defer moq.BroadcastRequests.release(move requests)
+        let source = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let config = moq.video.TrackConfig {
+            id: "cam"
+            rendition: moq.media.Video { codec: "avc3.42c01f", description: .None, coded: .None, display_aspect: .None, bitrate: .None, framerate: .None, container: .Legacy }
+            output: backlog()
+        }
+        scope {
+            let watching = fork { try moq.video.Consumer.subscribe(source, config) }
+            let served = try serve_camera(broadcast, requests)
+            let reader = watching.join_ok()?
+            defer moq.video.Consumer.release(move reader)
+            served?
+            assert screen(reader)? == ["0", "40000", "80000"]
+        }
+    }
+}
+
+/// Accept one session and hold it until the peer leaves.
+priv fn serve_one(server: moq.Server) needs { moq.Native } fails { moq.Error } {
+    let .Some(request) = server.accept()? else { return }
+    defer moq.Request.release(move request)
+    let session = request.accept(moq.default_origins())?
+    defer moq.Session.release(move session)
+    // However it ends, it is over.
+    let _ = try session.closed()
+}
+
+@timeout(ms: 60_000)
+test "simulcast rungs share a session's bandwidth" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let serving = moq.server_defaults(.Generate(["localhost"]))
+        serving.bind = .Some("127.0.0.1:0")
+        let server = moq.Server.listen(move serving)?
+        defer moq.Server.release(move server)
+        scope {
+            let accepting = fork { serve_one(server)? }
+            let climbed: Result<(), moq.Error> = try climb(server.local_addr())
+            accepting.join()?
+            climbed?
+        }
+    }
+}
+
+priv fn climb(addr: str) needs { moq.Native } fails { moq.Error } {
+    let config = moq.client_defaults()
+    config.bind = .Some("127.0.0.1:0")
+    config.tls.trust = .Insecure
+    let client = moq.Client.new(move config)?
+    defer moq.Client.release(move client)
+    let session = client.connect("https://$addr")?
+    defer moq.Session.release(move session)
+    let allocator = session.allocator()
+    defer moq.Allocator.release(move allocator)
+    let broadcast = moq.BroadcastProducer.new()?
+    defer moq.BroadcastProducer.release(move broadcast)
+    let source = broadcast.consume()?
+    defer moq.BroadcastConsumer.release(move source)
+    let listing = moq.media.CatalogProducer.new(broadcast)?
+    defer moq.media.CatalogProducer.release(move listing)
+    let input = camera(moq.video.PixelFormat.i420())
+    let low = moq.video.Producer.open(listing, moq.video.ProducerOptions { input, output: h264(), track: .Some("low"), bandwidth: .Some(allocator.share()) })?
+    defer moq.video.Producer.release(move low)
+    // Options let go unused leave the rung below open.
+    moq.video.ProducerOptions { input, output: h264(), bandwidth: .Some(allocator.share()), lower: .Some(low.share()) }.release()
+    let output = h264()
+    output.bitrate = .Some(3_000_000)
+    let high = moq.video.Producer.open(listing, moq.video.ProducerOptions { input, output, track: .Some("high"), bandwidth: .Some(allocator.share()), lower: .Some(low.share()) })?
+    defer moq.video.Producer.release(move high)
+
+    let priorities: Vec<i8> = []
+    for name in ["low", "high"] {
+        let reader = source.subscribe_track(name, .None)?
+        defer moq.TrackConsumer.release(move reader)
+        priorities.push(reader.info().priority)
+    }
+    assert priorities[1] == priorities[0] - 1
+    let .Some(reservation) = high.reservation() else { fail moq.Error.Internal("no claim") }
+    defer moq.Reservation.release(move reservation)
+    high.finish(.Some(at(1)))?
+    // Finished, it claims nothing, whoever still holds the handle.
+    assert reservation.rate() == .None && !claims(high)
+    assert claims(low)
+
+    // A rung needs an allocator to follow.
+    let adrift = moq.video.ProducerOptions { input, output: h264(), track: .Some("adrift"), lower: .Some(low.share()) }
+    assert refused(try moq.video.Producer.open(listing, move adrift)) { move p => p.release() } is .Some(moq.Error.Video { .. })
+}
+
+test "a surface and a read this platform never sends still arrive whole" {
+    provide { moq.Native } {
+        // A pointer with its top bit set, as the library would send it.
+        let w = moq.internal.Writer.new()
+        w.put_bool(true)
+        w.put_len(1)
+        w.put_u64(0xffff_0000_1234_5678)
+        assert moq.internal.lift_optional_video_surface(w.finish()) == .Some(.PixelBuffer { pointer: 0xffff_0000_1234_5678 })
+        let unknown = moq.internal.Writer.new()
+        unknown.put_bool(true)
+        unknown.put_len(4)
+        let .Some(read) = moq.internal.lift_optional_video_read(unknown.finish()) else {
+            assert false
+            return
+        }
+        assert describe(move read)? == "unknown"
+    }
+}

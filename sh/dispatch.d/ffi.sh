@@ -6,13 +6,14 @@
 # generate from it, built by the `cargo build-ffi` alias in .cargo/config.toml.
 # Each binding's check also compiles its doc samples, and py, go, and cpp build
 # or type-check their interop client. Python, Kotlin, and Swift
-# render through the rs/uniffi-bindgen generator fork. kt, swift, go, and cpp
-# C, C++, Kotlin, and Go share the dispatcher ffi lane and the absolute
+# render through the rs/uniffi-bindgen generator fork, which also holds
+# Blood's backend. kt, swift, go, and cpp
+# C, C++, Blood, Kotlin, and Go share the dispatcher ffi lane and the absolute
 # target/ffi build directory before reading libmoq_ffi.so. Swift keeps its
 # platform-specific build. py takes target/ffi-testing for its testing,openh264
 # build.
 #
-# The active wrappers (py, c, cpp) gate every rs/moq-ffi change. The frozen ones
+# The active wrappers (py, c, cpp, blood) gate every rs/moq-ffi change. The frozen ones
 # (kt, swift, go) select only on their own trees: a full gate, Nightly's
 # suite-native.yml (Go, Kotlin), and platform.yml (Swift) catch a moq-ffi change
 # that breaks them.
@@ -25,6 +26,10 @@ module c '^(sdk/|\.cargo/config\.toml$|c/|sh/c/|sh/cpp/in-tree/|sh/clang-format\
 # The package links libmoq's native-libs lists, and compiles its doc samples.
 module cpp '^(sdk/|\.cargo/config\.toml$|cpp/moq/|test/interop/clients/cpp/|sh/cpp/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|doc/lib/cpp/|doc/lib/samples\.sh$)' \
     tools='cargo cmake c++ uniffi-bindgen-cpp clang-format' compiles=check lane=ffi fix
+# The package links libmoq's native-libs lists, and its archive pins the C++ package's FFI
+# release. No `fix`: `blood lint --fix` needs the bindings a build renders.
+module blood '^(sdk/|\.cargo/config\.toml$|workspace\.blood$|blood/|test/interop/clients/blood/|sh/blood/|rs/moq-ffi/|rs/uniffi-bindgen/|rs/libmoq/native-libs/|cpp/moq/FFI_VERSION$|doc/lib/blood/|doc/lib/samples\.sh$)' \
+    tools='cargo blood' compiles=check lane=ffi
 module kt '^(sdk/|\.cargo/config\.toml$|kt/|sh/kt/|doc/lib/kt/|doc/lib/samples\.sh$)' \
     tools='cargo gradle java ktfmt' compiles=check lane=ffi fix
 # swift needs no tools: it skips off macOS by design, and platform.yml is its
@@ -48,4 +53,5 @@ check_py() { if cached; then task --only py; else run just py check; fi; }
 check_kt() { if cached; then task --only kt; else run just kt check; fi; }
 check_c() { if cached; then task --only c; else run just c check; fi; }
 check_cpp() { if cached; then task --only cpp; else run just cpp check; fi; }
+check_blood() { if cached; then task --only blood; else run just blood check; fi; }
 check_go() { if cached; then task --only go; else run just go check; fi; }

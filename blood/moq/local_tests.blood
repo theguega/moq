@@ -1,0 +1,1854 @@
+/// The network layer with no network: origins, broadcasts, tracks, groups, and datagrams.
+namespace moq
+
+test "an error reads as the library words it" {
+    provide { moq.Native } {
+        assert moq.Error.Closed.message() == "closed"
+        assert moq.Error.Transport("reset").message() == "transport: reset"
+        let details = moq.ProtocolError { scope: .Stream, code: 468, kind: .App, message: "gone" }
+        assert moq.Error.Protocol(details).message() == "gone"
+    }
+}
+
+priv fn refuses_auth(scope: moq.ErrorScope, code: u32, kind: moq.ProtocolKind) -> bool needs { moq.Native } {
+    moq.Error.Protocol(moq.ProtocolError { scope, code, kind, message: "x" }).is_auth()
+}
+
+test "an error says whether it refused credentials" {
+    provide { moq.Native } {
+        assert refuses_auth(.Session, 0x2, .Unauthorized)
+        assert refuses_auth(.Session, 0x18, .Expired)
+        assert refuses_auth(.Stream, 0x3B, .Unauthorized)
+        assert !refuses_auth(.Session, 0x7, .TooManyRequests)
+        assert !refuses_auth(.Session, 64 + 404, .App)
+        assert !refuses_auth(.Session, 0x1F, .Unknown)
+        assert moq.Error.Expired.is_auth()
+        assert moq.Error.Unauthorized.is_auth()
+        assert !moq.Error.NotFound.is_auth()
+    }
+}
+
+test "an error says whether it ended a shutdown and whether to retry" {
+    provide { moq.Native } {
+        assert moq.Error.Closed.is_shutdown()
+        assert moq.Error.Cancelled.is_shutdown()
+        assert !moq.Error.Dropped.is_shutdown()
+        assert moq.Error.Dropped.retry() == .Same
+        assert moq.Error.Busy.retry() == .Same
+        assert moq.Error.Connect("timed out").retry() == .Same
+        for e in [moq.Error.NotFound, moq.Error.Refused("404"), moq.Error.Invalid("rewound"), moq.Error.Duplicate] {
+            assert e.retry() == .Never
+            assert !e.is_auth()
+            assert !e.is_shutdown()
+        }
+        let unroutable = moq.ProtocolError { scope: .Stream, code: 0x36, kind: .Unroutable, message: "x" }
+        assert moq.Error.Protocol(unroutable).retry() == .Reroute
+    }
+}
+
+test "an identity is its text" {
+    provide { moq.Native } {
+        let cam = moq.Identity.parse("cam")?
+        defer moq.Identity.release(move cam)
+        let same = moq.Identity.parse("cam")?
+        defer moq.Identity.release(move same)
+        let other = moq.Identity.parse("other")?
+        defer moq.Identity.release(move other)
+        assert cam.text() == "cam"
+        assert cam.display() == "cam"
+        assert cam.debug().contains("cam")
+        assert !cam.is_minted()
+        assert cam.equals(same)
+        assert cam.hash() == same.hash()
+        assert !cam.equals(other)
+    }
+}
+
+/// Why an identity of `length` bytes was refused.
+priv fn identity_failure(length: u64) -> Option<moq.Error> needs { moq.Native } {
+    let text = Vec.into_str_lossy(Vec.filled<u8>(length, 'a'))
+    failure_of(try moq.Identity.parse(text)) { move i => moq.Identity.release(move i) }
+}
+
+test "an identity holds 1 to 256 bytes" {
+    provide { moq.Native } {
+        assert identity_failure(0) is .Some(.InvalidIdentity { .. })
+        assert identity_failure(1) is .None
+        assert identity_failure(256) is .None
+        assert identity_failure(257) is .Some(.InvalidIdentity { .. })
+    }
+}
+
+test "the defaults are the library's" {
+    provide { moq.Native } {
+        let versions = moq.versions()
+        assert versions.contains("moq-lite-07")
+        let idle = moq.idle_timeout_defaults()
+        assert idle.quic.ns > 0
+        assert idle.qmux.ns > 0
+        let subscription = moq.subscription_defaults()
+        assert subscription.delay == moq.Delay { min: .None, max: .Some(std.time.millis(0)) }
+        assert subscription.ranges is .None
+        let client = moq.client_defaults()
+        defer moq.ClientConfig.release(move client)
+        // Empty offers every version.
+        assert client.versions.is_empty()
+        assert client.quic.max_streams is .Some(_)
+        assert client.tls.trust == .System
+        assert client.mode is .Redial { .. }
+        let server = moq.server_defaults(.Generate(["localhost"]))
+        defer moq.ServerConfig.release(move server)
+        assert server.implementation is .None
+        assert server.origins is .Separate { publish: .None, consume: .None }
+    }
+}
+
+test "a compression and a congestion control name themselves" {
+    provide { moq.Native } {
+        assert moq.Compression.deflate().name() == "deflate"
+        assert "${moq.CongestionControl.cubic()}" == "CongestionControl.cubic"
+        assert moq.CongestionControl.kbr() == moq.CongestionControl.kbr()
+        assert moq.CongestionControl.kbr() != moq.CongestionControl.bbr()
+        assert moq.CongestionControl.cubic() != moq.CongestionControl.unlimited()
+    }
+}
+
+test "the log level is set once" {
+    provide { moq.Native } {
+        assert (try moq.log_level("loud")).err() is .Some(.LogLevel { .. })
+        moq.log_level("error")?
+        assert (try moq.log_level("error")).err() is .Some(.Log { .. })
+    }
+}
+
+/// Each test runs in a process of its own, so this stops nobody else's workers.
+@timeout(ms: 30000)
+test "shutdown cancels later waits and leaves handles safe to release" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        moq.BroadcastProducer.release(broadcast.share())
+        let consumer = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move consumer)
+        moq.BroadcastConsumer.release(consumer.share())
+        broadcast.close()?
+        consumer.closed()?
+        moq.shutdown()
+        moq.shutdown()
+        assert (try consumer.closed()).err() == .Some(.Cancelled)
+    }
+}
+
+/// One announce event, without its handles.
+@derive(Eq, Show)
+priv struct Seen {
+    present: bool
+    prefix: str
+    cost: u64
+    identity: str
+}
+
+priv fn seen(present: bool, move announce: moq.Announce) -> Seen needs { moq.Native } {
+    let seen = Seen {
+        present
+        prefix: announce.prefix.clone()
+        cost: announce.route.cost
+        identity: announce.route.identity.text()
+    }
+    announce.release()
+    seen
+}
+
+/// The next announce event, or `.None` once the stream ended.
+priv fn next_seen(announced: moq.AnnounceConsumer) -> Option<Seen> needs { moq.Native } fails { moq.Error } {
+    match move announced.next()? {
+        .Some(.Present { announce }) => .Some(seen(true, move announce)),
+        .Some(.Absent { announce }) => .Some(seen(false, move announce)),
+        .Some(.Unknown) | .None => .None
+    }
+}
+
+/// Resolve `path` and let it go, returning why it failed.
+priv fn request_failure(origin: moq.OriginConsumer, path: str) -> Option<moq.Error> needs { moq.Native } {
+    failure_of(try origin.request(path)) { move b => moq.BroadcastConsumer.release(move b) }
+}
+
+/// Whether the followed path is served after its next change.
+priv fn follow_once(following: moq.Following) -> bool needs { moq.Native } fails { moq.Error } {
+    let .Some(broadcast) = following.available()? else { return false }
+    moq.BroadcastConsumer.release(move broadcast)
+    true
+}
+
+priv fn route_id(route: moq.Route) -> str needs { moq.Native } {
+    let identity = route.identity()
+    defer moq.Identity.release(move identity)
+    identity.text()
+}
+
+@timeout(ms: 30000)
+test "a route is reachable only while announced" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig { cache_capacity_bytes: .Some(4096) })
+        defer moq.OriginProducer.release(move origin)
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        moq.OriginConsumer.release(consumer.share())
+        let route = origin.route("live", moq.RouteOptions { hidden: true, cost: 3 })?
+        defer moq.Route.release(move route)
+        moq.Route.release(route.share())
+        assert kind_of(request_failure(consumer, "live")) == .Some(.Unroutable)
+
+        route.announce()?
+        let announced = consumer.announced(moq.AnnounceConfig {})?
+        defer moq.AnnounceConsumer.release(move announced)
+        moq.AnnounceConsumer.release(announced.share())
+        let identity = route_id(route)
+        assert next_seen(announced)? == .Some(Seen { present: true, prefix: "live", cost: 3, identity: identity.clone() })
+        assert request_failure(consumer, "live") is .None
+
+        route.withdraw()?
+        assert next_seen(announced)? == .Some(Seen { present: false, prefix: "live", cost: 3, identity: identity.clone() })
+        assert kind_of(request_failure(consumer, "live")) == .Some(.Unroutable)
+
+        // A hidden route keeps the price for its next announcement, and its identity.
+        route.set_cost(5)?
+        route.announce()?
+        assert next_seen(announced)? == .Some(Seen { present: true, prefix: "live", cost: 5, identity: identity })
+        assert request_failure(consumer, "live") is .None
+
+        announced.cancel()
+        assert (try next_seen(announced)).err() == .Some(.Cancelled)
+    }
+}
+
+@timeout(ms: 30000)
+test "an announcement stream lists one prefix, and hidden paths when asked" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let alice = consumer.announced(moq.AnnounceConfig { prefix: "room/alice" })?
+        defer moq.AnnounceConsumer.release(move alice)
+        let bob = consumer.announced(moq.AnnounceConfig { prefix: "room/bob", hidden: true })?
+        defer moq.AnnounceConsumer.release(move bob)
+        {
+            let secret = origin.route("room/alice/.secret", moq.RouteOptions {})?
+            defer moq.Route.release(move secret)
+            let dot = origin.route("room/bob/.dot", moq.RouteOptions {})?
+            defer moq.Route.release(move dot)
+            let chat = origin.route("room/alice/chat", moq.RouteOptions {})?
+            defer moq.Route.release(move chat)
+            let .Some(first) = next_seen(alice)? else { fail ended() }
+            assert first.present
+            assert first.prefix == "room/alice/chat"
+            let .Some(hidden) = next_seen(bob)? else { fail ended() }
+            assert hidden.prefix == "room/bob/.dot"
+        }
+        // Releasing the last handle of each route retracted it.
+        let .Some(gone) = next_seen(alice)? else { fail ended() }
+        assert !gone.present
+        assert gone.prefix == "room/alice/chat"
+
+        let wildcard = failure_of(try consumer.announced(moq.AnnounceConfig { prefix: "room/*" })) { move a =>
+            moq.AnnounceConsumer.release(move a)
+        }
+        assert wildcard is .Some(.InvalidPrefix { .. })
+    }
+}
+
+@timeout(ms: 30000)
+test "releasing the last producer of an origin ends its streams" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let second = origin.share()
+        let opened = try consumer.announced(moq.AnnounceConfig {})
+        moq.OriginProducer.release(move origin)
+        // The second handle alone still publishes.
+        let routed = failure_of(try second.route("live", moq.RouteOptions {})) { move r => moq.Route.release(move r) }
+        moq.OriginProducer.release(move second)
+        let announced = opened?
+        defer moq.AnnounceConsumer.release(move announced)
+        assert routed is .None
+        // That route came and went before anyone read, so the listing skips it.
+        assert next_seen(announced)? is .None
+    }
+}
+
+@timeout(ms: 30000)
+test "an identity pins what a request and a follower accept" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let cam = moq.Identity.parse("cam")?
+        defer moq.Identity.release(move cam)
+        let other = moq.Identity.parse("other")?
+        defer moq.Identity.release(move other)
+        let options = moq.RouteOptions { identity: .Some(moq.StableIdentity { id: cam.share(), epoch: 0 }) }
+        let route = origin.route("live", move options)?
+        defer moq.Route.release(move route)
+        assert route_id(route) == "cam"
+
+        let pinned = consumer.request("live", .Some(cam.share()))?
+        moq.BroadcastConsumer.release(move pinned)
+        let refused = failure_of(try consumer.request("live", .Some(other.share()))) { move b =>
+            moq.BroadcastConsumer.release(move b)
+        }
+        assert kind_of(refused) == .Some(.Unroutable)
+
+        let following = consumer.follow("live", .Some(cam.share()))?
+        defer moq.Following.release(move following)
+        moq.Following.release(following.share())
+        assert follow_once(following)?
+        // Another identity taking the path over ends the pinned stream.
+        let taken = origin.route("live", moq.RouteOptions { identity: .Some(moq.StableIdentity { id: other.share(), epoch: 0 }) })?
+        defer moq.Route.release(move taken)
+        assert !follow_once(following)?
+    }
+}
+
+@timeout(ms: 30000)
+test "a follower moves to each identity, and offline between them" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let following = consumer.follow("live")?
+        defer moq.Following.release(move following)
+        let announced = consumer.announced(moq.AnnounceConfig {})?
+        defer moq.AnnounceConsumer.release(move announced)
+
+        let first = origin.route("live", moq.RouteOptions {})?
+        defer moq.Route.release(move first)
+        assert follow_once(following)?
+        let .Some(listed) = next_seen(announced)? else { fail ended() }
+        assert listed.identity == route_id(first)
+
+        // The path stays present, so neither the new price nor the new stream is listed.
+        first.set_cost(1)?
+        let second = origin.route("live", moq.RouteOptions {})?
+        defer moq.Route.release(move second)
+        assert route_id(second) != route_id(first)
+        assert follow_once(following)?
+        first.withdraw()?
+        second.withdraw()?
+        assert !follow_once(following)?
+        let .Some(absent) = next_seen(announced)? else { fail ended() }
+        assert !absent.present
+        assert absent.identity == route_id(first)
+
+        second.announce()?
+        assert follow_once(following)?
+        following.cancel()
+        assert (try follow_once(following)).err() == .Some(.Cancelled)
+    }
+}
+
+@timeout(ms: 30000)
+test "the route or its broadcast keeps the path announced" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let route = origin.route("live", moq.RouteOptions {})?
+        let broadcast = route.broadcast()
+        defer moq.BroadcastProducer.release(move broadcast)
+        moq.Route.release(move route)
+        assert request_failure(consumer, "live") is .None
+        broadcast.close()?
+        assert kind_of(request_failure(consumer, "live")) == .Some(.Unroutable)
+
+        // Cancelling retracts it under a live track, and later calls fail.
+        let cancelled = origin.route("cancelled", moq.RouteOptions {})?
+        defer moq.Route.release(move cancelled)
+        let inner = cancelled.broadcast()
+        defer moq.BroadcastProducer.release(move inner)
+        let track = inner.publish_track("data", .None)?
+        defer moq.TrackProducer.release(move track)
+        assert request_failure(consumer, "cancelled") is .None
+        cancelled.cancel()
+        assert kind_of(request_failure(consumer, "cancelled")) == .Some(.Unroutable)
+        assert (try cancelled.announce()).err() == .Some(.Cancelled)
+        // Its broadcast lives on for its other handles.
+        track.write_frame(text_frame("still here", key(0)))?
+    }
+}
+
+/// Publish a track at `path` and return it alone.
+priv fn track_alone(origin: moq.OriginProducer, path: str) -> moq.TrackProducer needs { moq.Native } fails { moq.Error } {
+    let route = origin.route(path, moq.RouteOptions {})?
+    defer moq.Route.release(move route)
+    let broadcast = route.broadcast()
+    defer moq.BroadcastProducer.release(move broadcast)
+    broadcast.publish_track("data", .None)?
+}
+
+@timeout(ms: 30000)
+test "a track alone keeps its broadcast announced until it is released" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let track = track_alone(origin, "live")?
+        let another = track.share()
+        let reached = request_failure(consumer, "live")
+        moq.TrackProducer.release(move track)
+        let shared = request_failure(consumer, "live")
+        moq.TrackProducer.release(move another)
+        assert reached is .None
+        // One handle left still holds it, and none does not.
+        assert shared is .None
+        assert kind_of(request_failure(consumer, "live")) == .Some(.Unroutable)
+    }
+}
+
+@timeout(ms: 30000)
+test "a closed route leaves its replacement alone" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let stale = origin.route("live", moq.RouteOptions {})?
+        defer moq.Route.release(move stale)
+        let broadcast = stale.broadcast()
+        defer moq.BroadcastProducer.release(move broadcast)
+        broadcast.close()?
+        broadcast.close()?
+
+        let replacement = origin.route("live", moq.RouteOptions {})?
+        defer moq.Route.release(move replacement)
+        assert (try stale.announce()).err() == .Some(.Closed)
+        assert (try stale.set_cost(1)).err() == .Some(.Closed)
+        assert (try stale.set_auth(.None)).err() == .Some(.Closed)
+        stale.withdraw()?
+        assert request_failure(consumer, "live") is .None
+    }
+}
+
+/// Request `path`, subscribe to `track`, and read its first frame.
+priv fn read_path(origin: moq.OriginConsumer, path: str, track: str) -> Option<str> needs { moq.Native } fails { moq.Error } {
+    let broadcast = origin.request(path)?
+    defer moq.BroadcastConsumer.release(move broadcast)
+    read_track(broadcast, track)?
+}
+
+/// Subscribe to `track` and read its first frame.
+priv fn read_track(broadcast: moq.BroadcastConsumer, track: str) -> Option<str> needs { moq.Native } fails { moq.Error } {
+    let reader = broadcast.subscribe_track_ordered(track, .None)?
+    defer moq.OrderedTrackConsumer.release(move reader)
+    moq.OrderedTrackConsumer.release(reader.share())
+    text_of(reader.read_frame()?)
+}
+
+priv fn next_request(claim: moq.Claim) -> moq.BroadcastRequest needs { moq.Native } fails { moq.Error } {
+    let .Some(request) = claim.requested()? else { fail ended() }
+    request
+}
+
+/// Route the next request as a job that fills its track before it answers, and hold it until `read`.
+priv fn route_job(claim: moq.Claim, text: str, read: std.sync.Latch) -> str needs { moq.Native } fails { moq.Error } {
+    let request = next_request(claim)?
+    defer moq.BroadcastRequest.release(move request)
+    moq.BroadcastRequest.release(request.share())
+    let path = request.path()?
+    let job = request.route(moq.RouteOptions { hidden: true })?
+    defer moq.Route.release(move job)
+    let claimed = claim.identity()
+    defer moq.Identity.release(move claimed)
+    assert route_id(job) != claimed.text()
+    let broadcast = job.broadcast()
+    defer moq.BroadcastProducer.release(move broadcast)
+    let track = broadcast.publish_track("status", .None)?
+    defer moq.TrackProducer.release(move track)
+    track.write_frame(text_frame(text, key(0)))?
+    job.announce()?
+    assert (try request.path()).err() == .Some(.AlreadyResponded)
+    assert (try request.reject(1)).err() == .Some(.AlreadyResponded)
+    read.wait()
+    path
+}
+
+/// Wait until no subscriber wants the track.
+priv fn until_unwanted(demand: moq.TrackDemand) needs { moq.Native } fails { moq.Error } {
+    loop {
+        if !demand.wanted_changed()? { return }
+    }
+}
+
+@timeout(ms: 30000)
+test "a claim routes a job for the path requested" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let claim = origin.claim("live", moq.RouteOptions {})?
+        defer moq.Claim.release(move claim)
+        moq.Claim.release(claim.share())
+        let done = std.sync.Latch.new(1)
+        scope {
+            let job = fork { route_job(claim, "served on demand", done)? }
+            let read = try read_path(consumer, "live/cam", "status")
+            done.count_down()
+            assert job.join()? == "live/cam"
+            assert read? == .Some("served on demand")
+        }
+    }
+}
+
+priv fn serve_held(claim: moq.Claim, held: moq.BroadcastConsumer) needs { moq.Native } fails { moq.Error } {
+    let request = next_request(claim)?
+    defer moq.BroadcastRequest.release(move request)
+    request.serve(held)?
+    assert (try request.serve(held)).err() == .Some(.AlreadyResponded)
+}
+
+priv fn reject_next(claim: moq.Claim, code: u16) needs { moq.Native } fails { moq.Error } {
+    let request = next_request(claim)?
+    defer moq.BroadcastRequest.release(move request)
+    request.reject(code)?
+}
+
+@timeout(ms: 30000)
+test "a claim serves a held broadcast, or rejects with a code" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let held = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move held)
+        let track = held.publish_track("status", .None)?
+        defer moq.TrackProducer.release(move track)
+        track.write_frame(text_frame("held", key(0)))?
+        let source = held.consume()?
+        defer moq.BroadcastConsumer.release(move source)
+        let claim = origin.claim("", moq.RouteOptions {})?
+        defer moq.Claim.release(move claim)
+        scope {
+            let serving = fork { serve_held(claim, source)? }
+            let read = try read_path(consumer, "any/path", "status")
+            serving.join()?
+            assert read? == .Some("held")
+        }
+        scope {
+            let rejecting = fork { reject_next(claim, 404)? }
+            let refused = request_failure(consumer, "missing")
+            rejecting.join()?
+            let .Some(.Protocol { details }) = refused else { fail ended() }
+            assert details.kind == .App
+            // Application codes sit above the 64 the protocol keeps.
+            assert details.code == 64 + 404
+        }
+    }
+}
+
+/// Answer the next request with a job dearer than the claim it was asked through.
+priv fn route_dear(claim: moq.Claim) -> Option<moq.Error> needs { moq.Native } fails { moq.Error } {
+    let request = next_request(claim)?
+    defer moq.BroadcastRequest.release(move request)
+    failure_of(try request.route(moq.RouteOptions { cost: 5 })) { move r => moq.Route.release(move r) }
+}
+
+@timeout(ms: 30000)
+test "a job at a claim's own prefix costs no more than the claim" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let claim = origin.claim("live", moq.RouteOptions { cost: 1 })?
+        defer moq.Claim.release(move claim)
+        scope {
+            let routing = fork { route_dear(claim)? }
+            let refused = request_failure(consumer, "live")
+            assert kind_of(routing.join()?) == .Some(.Unroutable)
+            assert refused is .Some(_)
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a claim withdraws, re-prices, and comes back as the same stream" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let announced = consumer.announced(moq.AnnounceConfig {})?
+        defer moq.AnnounceConsumer.release(move announced)
+        let claim = origin.claim("live", moq.RouteOptions { cost: 2 })?
+        defer moq.Claim.release(move claim)
+        let id = claim.identity()
+        defer moq.Identity.release(move id)
+        let identity = id.text()
+        assert next_seen(announced)? == .Some(Seen { present: true, prefix: "live", cost: 2, identity: identity.clone() })
+        claim.withdraw()?
+        assert next_seen(announced)? == .Some(Seen { present: false, prefix: "live", cost: 2, identity: identity.clone() })
+        assert kind_of(request_failure(consumer, "live/cam")) == .Some(.Unroutable)
+        claim.set_cost(9)?
+        claim.set_auth(.None)?
+        claim.announce()?
+        assert next_seen(announced)? == .Some(Seen { present: true, prefix: "live", cost: 9, identity: identity })
+
+        scope {
+            let pending = fork { request_failure(consumer, "live/cam") }
+            let request = try next_request(claim)
+            claim.cancel()
+            let refused = pending.join_ok()
+            let request = request?
+            defer moq.BroadcastRequest.release(move request)
+            // Retracting the claim refuses the request it had handed out.
+            assert request.path()? == "live/cam"
+            assert kind_of(refused) == .Some(.Unroutable)
+        }
+        let after = failure_of(try next_request(claim)) { move r => moq.BroadcastRequest.release(move r) }
+        assert after == .Some(.Cancelled)
+        assert (try claim.announce()).err() == .Some(.Cancelled)
+    }
+}
+
+priv fn read_back(broadcast: moq.BroadcastProducer, name: str, info: Option<moq.TrackInfo>) -> moq.TrackInfo needs { moq.Native } fails { moq.Error } {
+    let track = broadcast.publish_track(name, info)?
+    defer moq.TrackProducer.release(move track)
+    let reader = track.consume(.None)?
+    defer moq.TrackConsumer.release(move reader)
+    moq.TrackConsumer.release(reader.share())
+    let ordered = track.consume_ordered(.None)?
+    defer moq.OrderedTrackConsumer.release(move ordered)
+    assert reader.info() == ordered.info()
+    reader.info()
+}
+
+test "a reader sees the track's properties" {
+    provide { moq.Native } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let info = moq.TrackInfo {
+            priority: -3
+            max_age: .Some(std.time.millis(2500))
+            refresh: moq.TrackRefresh { ratio: .Some(2), interval: .Some(std.time.millis(500)) }
+            timescale: .Some(90000)
+            compression: .Some(moq.Compression.deflate())
+        }
+        assert read_back(broadcast, "set", .Some(info))? == info
+        let unlimited = moq.TrackInfo { max_age: .None }
+        assert read_back(broadcast, "unlimited", .Some(unlimited))? == unlimited
+        // No record means no max age at all, not an unlimited one.
+        assert read_back(broadcast, "default", .None)? == moq.TrackInfo { max_age: .Some(std.time.millis(0)) }
+    }
+}
+
+/// Every group from `start` on, oldest first, however far the live edge ran ahead.
+priv fn from_start(start: u64) -> moq.Subscription needs { moq.Native } {
+    moq.Subscription {
+        delay: moq.Delay { min: .None, max: .Some(std.time.seconds(10)) }
+        ranges: .Some([moq.Range { start: .Some(key(start)), order: .Some(.Ascending) }])
+    }
+}
+
+/// The start of the next group by arrival, or `.None` once the track ended.
+priv fn next_arrival(reader: moq.TrackConsumer) -> Option<u64> needs { moq.Native } fails { moq.Error } {
+    let .Some(group) = reader.recv_group()? else { return .None }
+    defer moq.GroupConsumer.release(move group)
+    moq.GroupConsumer.release(group.share())
+    .Some(group.start())
+}
+
+/// The start of the next group in order, or `.None` once the track ended.
+priv fn next_start(reader: moq.OrderedTrackConsumer) -> Option<u64> needs { moq.Native } fails { moq.Error } {
+    let .Some(group) = reader.next_group()? else { return .None }
+    defer moq.GroupConsumer.release(move group)
+    .Some(group.start())
+}
+
+/// Write one finished group.
+priv fn write_group(track: moq.TrackProducer, text: str, timestamp: moq.Timestamp) needs { moq.Native } fails { moq.Error } {
+    let group = track.append_group(text_frame(text, timestamp))?
+    defer moq.GroupProducer.release(move group)
+    moq.GroupProducer.release(group.share())
+    group.finish()?
+}
+
+/// Write one finished group through the handler, which takes groups out of order.
+priv fn insert_group(requests: moq.TrackRequests, start: u64) needs { moq.Native } fails { moq.Error } {
+    let group = requests.create_group(text_frame("x", key(start)))?
+    defer moq.GroupProducer.release(move group)
+    group.finish()?
+}
+
+@timeout(ms: 30000)
+test "one reader takes groups as they arrive and another in order" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .Some(moq.TrackInfo { max_age: .None }))?
+        defer moq.TrackProducer.release(move track)
+        let arrival = track.consume(.Some(from_start(0)))?
+        defer moq.TrackConsumer.release(move arrival)
+        let ordered = track.consume_ordered(.Some(from_start(0)))?
+        defer moq.OrderedTrackConsumer.release(move ordered)
+        let requests = track.requests()?
+        defer moq.TrackRequests.release(move requests)
+        moq.TrackRequests.release(requests.share())
+        insert_group(requests, 5)?
+        assert next_arrival(arrival)? == .Some(5)
+        insert_group(requests, 3)?
+        assert next_arrival(arrival)? == .Some(3)
+        // Groups nobody will write any more stop holding the ordered reader back.
+        requests.cancel()
+        assert next_start(ordered)? == .Some(3)
+        assert next_start(ordered)? == .Some(5)
+        track.finish()?
+        assert next_arrival(arrival)? is .None
+        assert next_start(ordered)? is .None
+    }
+}
+
+@timeout(ms: 30000)
+test "a subscription picks the groups it reads" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .Some(moq.TrackInfo { max_age: .None, timescale: .Some(1000) }))?
+        defer moq.TrackProducer.release(move track)
+        for second in 0..4 {
+            // A timestamp converts to the track's milliseconds.
+            write_group(track, "x", moq.Timestamp { value: second, scale: .Some(1) })?
+        }
+        {
+            let backlog = track.consume_ordered(.Some(from_start(0)))?
+            defer moq.OrderedTrackConsumer.release(move backlog)
+            assert next_start(backlog)? == .Some(0)
+            assert next_start(backlog)? == .Some(1000)
+        }
+        {
+            // A time names the group containing it, and the end includes its group.
+            let middle = from_start(1500)
+            middle.ranges = .Some([moq.Range { start: .Some(key(1500)), end: .Some(key(2500)), order: .Some(.Ascending) }])
+            let window = track.consume_ordered(.Some(middle))?
+            defer moq.OrderedTrackConsumer.release(move window)
+            assert next_start(window)? == .Some(1000)
+            assert next_start(window)? == .Some(2000)
+            assert next_start(window)? is .None
+        }
+        {
+            // With no start, the delay places the join: a zero `min` at the newest group.
+            let live = from_start(0)
+            live.delay = moq.Delay { min: .Some(std.time.millis(0)), max: .None }
+            live.ranges = .Some([moq.Range { order: .Some(.Ascending) }])
+            let newest = track.consume_ordered(.Some(live))?
+            defer moq.OrderedTrackConsumer.release(move newest)
+            assert next_start(newest)? == .Some(3000)
+        }
+        let scaled = from_start(0)
+        scaled.ranges = .Some([moq.Range { start: .Some(at_ms(0)) }])
+        let refused = failure_of(try track.consume(.Some(scaled))) { move r => moq.TrackConsumer.release(move r) }
+        assert refused is .Some(.Invalid { .. })
+    }
+}
+
+@timeout(ms: 30000)
+test "updating a subscription moves what it reads" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .Some(moq.TrackInfo { max_age: .None }))?
+        defer moq.TrackProducer.release(move track)
+        let nothing = moq.subscription_defaults()
+        nothing.ranges = .Some([])
+        let arrival = track.consume(.Some(nothing.clone()))?
+        defer moq.TrackConsumer.release(move arrival)
+        let ordered = track.consume_ordered(.Some(nothing))?
+        defer moq.OrderedTrackConsumer.release(move ordered)
+        write_group(track, "x", key(0))?
+        write_group(track, "x", key(1))?
+        arrival.update(from_start(1))?
+        assert next_arrival(arrival)? == .Some(1)
+        ordered.update(from_start(0))?
+        assert next_start(ordered)? == .Some(0)
+        arrival.cancel()
+        ordered.cancel()
+        assert (try next_arrival(arrival)).err() == .Some(.Cancelled)
+        assert (try next_start(ordered)).err() == .Some(.Cancelled)
+        assert (try arrival.update(from_start(0))).err() == .Some(.Cancelled)
+        assert (try ordered.update(from_start(0))).err() == .Some(.Cancelled)
+        // What the subscription learned outlives it.
+        assert arrival.info() == moq.TrackInfo { max_age: .None }
+    }
+}
+
+/// The texts of every frame left in the group.
+priv fn rest_of(group: moq.GroupConsumer) -> Vec<str> needs { moq.Native } fails { moq.Error } {
+    let texts: Vec<str> = []
+    loop {
+        let .Some(text) = text_of(group.read_frame()?) else { return texts }
+        texts.push(text)
+    }
+}
+
+/// Why appending a group at `timestamp` was refused.
+priv fn append_failure(track: moq.TrackProducer, timestamp: moq.Timestamp) -> Option<moq.Error> needs { moq.Native } {
+    failure_of(try track.append_group(text_frame("x", timestamp))) { move g => moq.GroupProducer.release(move g) }
+}
+
+@timeout(ms: 30000)
+test "a group is read frame by frame until it finishes" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .Some(moq.TrackInfo { max_age: .None, timescale: .Some(1_000_000) }))?
+        defer moq.TrackProducer.release(move track)
+        let group = track.append_group(text_frame("one", at_ms(2)))?
+        defer moq.GroupProducer.release(move group)
+        assert group.start() == 2000
+        let reader = group.consume()?
+        defer moq.GroupConsumer.release(move reader)
+        let late = group.consume()?
+        defer moq.GroupConsumer.release(move late)
+        assert reader.start() == 2000
+
+        let micros = moq.Timestamp { value: 2500, scale: .Some(1_000_000) }
+        group.write_frame(text_frame("", micros))?
+        assert track.largest()? == .Some(moq.Position { group: 2000, frame: 1 })
+        // A frame may not fall below the one before it, nor lack the track's time.
+        assert (try group.write_frame(text_frame("early", at_ms(2)))).err() is .Some(.Invalid { .. })
+        assert (try group.write_frame(text_frame("untimed", key(3000)))).err() is .Some(.Invalid { .. })
+        group.finish_at(3000)?
+        assert (try group.write_frame(text_frame("late", at_ms(3)))).err() is .Some(_)
+        // The start converted to the track's scale, and the payload may be empty.
+        assert reader.read_frame()? == .Some(moq.Frame {
+            payload: std.bytes.of_str("one")
+            timestamp: moq.Timestamp { value: 2000, scale: .Some(1_000_000) }
+        })
+        assert reader.read_frame()? == .Some(moq.Frame { payload: [], timestamp: micros })
+        assert reader.read_frame()? is .None
+        late.cancel()
+        assert (try late.read_frame()).err() == .Some(.Cancelled)
+
+        // The next group starts no earlier than where that one ended.
+        let .Some(.Invalid { reason }) = append_failure(track, moq.Timestamp { value: 2999, scale: .Some(1_000_000) }) else {
+            fail ended()
+        }
+        assert reason.contains("at or after")
+        assert append_failure(track, at_ms(3)) is .None
+    }
+}
+
+@timeout(ms: 30000)
+test "a timestamp past the range is an overflow" {
+    provide { moq.Native } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .Some(moq.TrackInfo { max_age: .None, timescale: .Some(1000) }))?
+        defer moq.TrackProducer.release(move track)
+        assert append_failure(track, at_ms(1 << 62)) == .Some(.TimeOverflow)
+        assert append_failure(track, moq.Timestamp { value: 1, scale: .Some(0) }) == .Some(.TimeOverflow)
+    }
+}
+
+@timeout(ms: 30000)
+test "an aborted group and a skipped one end their readers" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .Some(moq.TrackInfo { max_age: .None }))?
+        defer moq.TrackProducer.release(move track)
+        let requests = track.requests()?
+        defer moq.TrackRequests.release(move requests)
+
+        let aborted = track.append_group(text_frame("head", key(0)))?
+        defer moq.GroupProducer.release(move aborted)
+        let cut = aborted.consume()?
+        defer moq.GroupConsumer.release(move cut)
+        aborted.abort()?
+        assert kind_of((try rest_of(cut)).err()) == .Some(.Cancel)
+        assert (try aborted.ready(1)).err() == .Some(.Closed)
+
+        let skipped = track.append_group(text_frame("head", key(1)))?
+        defer moq.GroupProducer.release(move skipped)
+        let passed = skipped.consume()?
+        defer moq.GroupConsumer.release(move passed)
+        skipped.skip()?
+        assert (try rest_of(passed)).err() == .Some(.NotFound)
+        // A skip is final.
+        assert (try insert_group(requests, 1)).err() is .Some(_)
+
+        // A finished group was produced: aborting only lets go of it, and skipping is refused.
+        let whole = track.append_group(text_frame("whole", key(2)))?
+        defer moq.GroupProducer.release(move whole)
+        let reader = whole.consume()?
+        defer moq.GroupConsumer.release(move reader)
+        whole.finish()?
+        assert (try whole.skip()).err() == .Some(.Closed)
+        whole.abort()?
+        assert rest_of(reader)? == ["whole"]
+    }
+}
+
+@timeout(ms: 30000)
+test "releasing a group unfinished ends its readers with an error" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .None)?
+        defer moq.TrackProducer.release(move track)
+        let group = track.append_group(text_frame("head", key(0)))?
+        let opened = try group.consume()
+        moq.GroupProducer.release(move group)
+        let reader = opened?
+        defer moq.GroupConsumer.release(move reader)
+        assert kind_of((try rest_of(reader)).err()) == .Some(.Cancel)
+    }
+}
+
+/// Frames this large fill a group's window in a couple of dozen.
+priv const MIB: u64 = 1024 * 1024
+
+priv fn big_frame() -> moq.Frame { moq.Frame { payload: Vec.filled<u8>(MIB, 7), timestamp: key(0) } }
+
+/// Write `frames` frames, waiting for room before each.
+priv fn write_paced(group: moq.GroupProducer, frames: u64) needs { moq.Native } fails { moq.Error } {
+    for _ in 0..frames {
+        group.ready(MIB)?
+        group.write_frame(big_frame())?
+    }
+    group.finish()?
+}
+
+@timeout(ms: 60000)
+test "a writer waiting for room loses no frame to a slow reader" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("tcp", .None)?
+        defer moq.TrackProducer.release(move track)
+        let group = track.append_group(big_frame())?
+        defer moq.GroupProducer.release(move group)
+        let reader = group.consume()?
+        defer moq.GroupConsumer.release(move reader)
+        scope {
+            let writing = fork { write_paced(group, 47)? }
+            let read = try rest_of(reader)
+            writing.join()?
+            assert read?.len() == 48
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a writer that runs past the window evicts the reader" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("tcp", .None)?
+        defer moq.TrackProducer.release(move track)
+        let group = track.append_group(big_frame())?
+        defer moq.GroupProducer.release(move group)
+        let reader = group.consume()?
+        defer moq.GroupConsumer.release(move reader)
+        assert reader.read_frame()? is .Some(_)
+        for _ in 0..47 { group.write_frame(big_frame())? }
+        group.finish()?
+        assert kind_of((try rest_of(reader)).err()) == .Some(.Evicted)
+    }
+}
+
+@timeout(ms: 30000)
+test "a track ends where it says" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .Some(moq.TrackInfo { max_age: .None }))?
+        defer moq.TrackProducer.release(move track)
+        assert track.largest()? is .None
+        write_group(track, "x", key(2))?
+        track.finish_at(5)?
+        write_group(track, "x", key(4))?
+        assert append_failure(track, key(5)) is .Some(_)
+        track.finish()?
+        assert (try track.write_frame(text_frame("late", key(4)))).err() is .Some(_)
+        let reader = track.consume_ordered(.Some(from_start(0)))?
+        defer moq.OrderedTrackConsumer.release(move reader)
+        assert next_start(reader)? == .Some(2)
+        assert text_of(reader.read_frame()?) == .Some("x")
+        assert reader.read_frame()? is .None
+
+        track.close()
+        track.close()
+        assert (try track.largest()).err() == .Some(.Closed)
+        assert (try track.write_frame(text_frame("late", key(9)))).err() == .Some(.Closed)
+        assert (try track.finish()).err() == .Some(.Closed)
+    }
+}
+
+@timeout(ms: 30000)
+test "releasing a track unfinished drops its reader" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .None)?
+        let second = track.share()
+        let opened = try track.consume_ordered(.None)
+        moq.TrackProducer.release(move track)
+        // One handle still holds the track open.
+        let written = try second.write_frame(text_frame("open", key(0)))
+        moq.TrackProducer.release(move second)
+        let reader = opened?
+        defer moq.OrderedTrackConsumer.release(move reader)
+        written?
+        assert text_of(reader.read_frame()?) == .Some("open")
+        assert (try reader.read_frame()).err() == .Some(.Dropped)
+    }
+}
+
+@timeout(ms: 30000)
+test "closing a broadcast ends everything on it" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .None)?
+        defer moq.TrackProducer.release(move track)
+        let duplicate = failure_of(try broadcast.publish_track("data", .None)) { move t => moq.TrackProducer.release(move t) }
+        assert duplicate == .Some(.Duplicate)
+        let tracks = broadcast.requests()?
+        defer moq.BroadcastRequests.release(move tracks)
+        moq.BroadcastRequests.release(tracks.share())
+        let datagrams = tracks.datagrams()?
+        defer moq.DatagramRequests.release(move datagrams)
+        moq.DatagramRequests.release(datagrams.share())
+        let fills = track.requests()?
+        defer moq.TrackRequests.release(move fills)
+        let consumer = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move consumer)
+        let reader = track.consume_ordered(.None)?
+        defer moq.OrderedTrackConsumer.release(move reader)
+        scope {
+            let closed = fork { consumer.closed()? }
+            let closing = try broadcast.close()
+            closed.join()?
+            closing?
+        }
+        broadcast.close()?
+        let asked = failure_of(try next_track(tracks)) { move r => moq.TrackRequest.release(move r) }
+        assert asked == .Some(ended())
+        let sent = failure_of(try next_datagrams(datagrams)) { move r => moq.DatagramRequest.release(move r) }
+        assert sent == .Some(ended())
+        let filled = failure_of(try next_fill(fills)) { move f => moq.Fill.release(move f) }
+        assert filled == .Some(ended())
+        assert kind_of((try reader.read_frame()).err()) == .Some(.Unroutable)
+        assert (try track.write_frame(text_frame("late", key(0)))).err() == .Some(.Closed)
+        let late = failure_of(try broadcast.publish_track("late", .None)) { move t => moq.TrackProducer.release(move t) }
+        assert late == .Some(.Closed)
+        let consumed = failure_of(try broadcast.consume()) { move c => moq.BroadcastConsumer.release(move c) }
+        assert consumed == .Some(.Closed)
+    }
+}
+
+priv fn next_track(requests: moq.BroadcastRequests) -> moq.TrackRequest needs { moq.Native } fails { moq.Error } {
+    let .Some(request) = requests.requested_track()? else { fail ended() }
+    request
+}
+
+priv fn next_datagrams(requests: moq.DatagramRequests) -> moq.DatagramRequest needs { moq.Native } fails { moq.Error } {
+    let .Some(request) = requests.requested()? else { fail ended() }
+    request
+}
+
+priv fn next_fill(requests: moq.TrackRequests) -> moq.Fill needs { moq.Native } fails { moq.Error } {
+    let .Some(fill) = requests.requested_fill()? else { fail ended() }
+    fill
+}
+
+@timeout(ms: 30000)
+test "a metadata reader gets headers without payloads" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("video", .Some(moq.TrackInfo { max_age: .None, timescale: .Some(1000) }))?
+        defer moq.TrackProducer.release(move track)
+        let consumer = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move consumer)
+        let nothing = moq.subscription_defaults()
+        nothing.ranges = .Some([])
+        let meta = consumer.subscribe_meta("video", .Some(nothing))?
+        defer moq.MetaConsumer.release(move meta)
+        moq.MetaConsumer.release(meta.share())
+        assert meta.info().timescale == .Some(1000)
+        let group = track.append_group(text_frame("key", at_ms(4)))?
+        defer moq.GroupProducer.release(move group)
+        group.write_frame(text_frame("", at_ms(5)))?
+        group.finish()?
+        // It asked for nothing until now.
+        meta.update(from_start(0))?
+        {
+            let .Some(headers) = meta.recv_group()? else { fail ended() }
+            defer moq.MetaGroup.release(move headers)
+            moq.MetaGroup.release(headers.share())
+            assert headers.start() == 4
+            assert headers.next_header()? == .Some(moq.FrameHeader { size: 3, timestamp: at_ms(4) })
+            assert headers.next_header()? == .Some(moq.FrameHeader { size: 0, timestamp: at_ms(5) })
+            assert headers.next_header()? is .None
+            headers.cancel()
+            assert (try headers.next_header()).err() == .Some(.Cancelled)
+        }
+        meta.cancel()
+        let after: Option<moq.Error> = match move (try meta.recv_group()) {
+            .Ok(.Some(g)) => {
+                moq.MetaGroup.release(move g)
+                .None
+            }
+            .Ok(.None) => .Some(ended()),
+            .Err(e) => .Some(e)
+        }
+        assert after == .Some(.Cancelled)
+    }
+}
+
+/// Fetch one group and read it whole.
+priv fn fetch_texts(broadcast: moq.BroadcastConsumer, track: str, start: u64, priority: i8) -> Vec<str> needs { moq.Native } fails { moq.Error } {
+    let group = broadcast.fetch_group(track, start, .Some(moq.FetchGroupOptions { priority }))?
+    defer moq.GroupConsumer.release(move group)
+    assert group.start() == start
+    rest_of(group)?
+}
+
+/// Serve the one group a fetch asks for, then let the fill go.
+priv fn fill_one(requests: moq.TrackRequests, text: str) needs { moq.Native } fails { moq.Error } {
+    let fill = next_fill(requests)?
+    defer moq.Fill.release(move fill)
+    moq.Fill.release(fill.share())
+    assert fill.start() == moq.Position { group: 7, frame: 0 }
+    assert fill.floor() == 7
+    assert fill.end() == 8
+    assert fill.priority()? == 11
+    assert fill.order()? == .Ascending
+    assert fill.wanted() == .Some(7)
+    assert fill.wanted_changed()? == .Some(7)
+    assert fill.is_wanted(7)
+    assert !fill.is_wanted(8)
+    {
+        let group = fill.accept(7)?
+        defer moq.GroupProducer.release(move group)
+        group.write_frame(text_frame(text, key(7)))?
+        group.finish()?
+    }
+    // The reader took it, so nobody waits for it any more.
+    fill.unwanted(7)?
+    assert !fill.is_wanted(7)
+    assert fill.wanted_changed()? is .None
+    fill.cancel()
+    assert (try fill.priority()).err() == .Some(.Cancelled)
+    assert (try fill.order()).err() == .Some(.Cancelled)
+    assert (try fill.wanted_changed()).err() == .Some(.Cancelled)
+    assert fill.wanted() is .None
+}
+
+priv fn drop_one(requests: moq.TrackRequests, start: u64) needs { moq.Native } fails { moq.Error } {
+    let fill = next_fill(requests)?
+    defer moq.Fill.release(move fill)
+    fill.drop_groups(start, start + 1)
+    assert fill.wanted() is .None
+}
+
+priv fn cancel_one(requests: moq.TrackRequests) needs { moq.Native } fails { moq.Error } {
+    let fill = next_fill(requests)?
+    defer moq.Fill.release(move fill)
+    fill.cancel()
+}
+
+@timeout(ms: 30000)
+test "a fetch reads a held group, or asks the handler for it" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("events", .Some(moq.TrackInfo { max_age: .None }))?
+        defer moq.TrackProducer.release(move track)
+        let consumer = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move consumer)
+        write_group(track, "held", key(0))?
+        assert fetch_texts(consumer, "events", 0, 3)? == ["held"]
+        // With no handler, what is not held does not exist.
+        assert (try fetch_texts(consumer, "events", 7, 0)).err() == .Some(.NotFound)
+
+        let requests = track.requests()?
+        defer moq.TrackRequests.release(move requests)
+        scope {
+            let filling = fork { fill_one(requests, "archive")? }
+            let fetched = try fetch_texts(consumer, "events", 7, 11)
+            filling.join()?
+            assert fetched? == ["archive"]
+        }
+        scope {
+            let dropping = fork { drop_one(requests, 5)? }
+            let fetched = (try fetch_texts(consumer, "events", 5, 0)).err()
+            dropping.join()?
+            assert fetched == .Some(.NotFound)
+        }
+        // Letting a fill go drops what it still owed.
+        scope {
+            let cancelling = fork { cancel_one(requests)? }
+            let fetched = (try fetch_texts(consumer, "events", 6, 0)).err()
+            cancelling.join()?
+            assert fetched == .Some(.NotFound)
+        }
+        requests.cancel()
+        let after = failure_of(try next_fill(requests)) { move f => moq.Fill.release(move f) }
+        assert after == .Some(.Cancelled)
+    }
+}
+
+/// Accept the track a fetch asks for, and serve the group through a handler made before it.
+priv fn serve_fetched(requests: moq.BroadcastRequests) needs { moq.Native } fails { moq.Error } {
+    let request = next_track(requests)?
+    defer moq.TrackRequest.release(move request)
+    moq.TrackRequest.release(request.share())
+    let fills = request.requests()?
+    defer moq.TrackRequests.release(move fills)
+    let track = request.accept(.Some(moq.TrackInfo { max_age: .None }))?
+    defer moq.TrackProducer.release(move track)
+    let fill = next_fill(fills)?
+    defer moq.Fill.release(move fill)
+    let group = fill.accept(3)?
+    defer moq.GroupProducer.release(move group)
+    group.write_frame(text_frame("archive", key(3)))?
+    group.finish()?
+    fill.unwanted(3)?
+}
+
+@timeout(ms: 30000)
+test "a fetch of an unknown track reaches the handler made before its accept" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let requests = broadcast.requests()?
+        defer moq.BroadcastRequests.release(move requests)
+        let consumer = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move consumer)
+        scope {
+            let serving = fork { serve_fetched(requests)? }
+            let fetched = try fetch_texts(consumer, "history", 3, 0)
+            serving.join()?
+            assert fetched? == ["archive"]
+        }
+    }
+}
+
+/// Answer a start in time with the group holding it, which only the handler can place.
+priv fn fill_from_floor(requests: moq.TrackRequests) needs { moq.Native } fails { moq.Error } {
+    let fill = next_fill(requests)?
+    defer moq.Fill.release(move fill)
+    assert fill.start() == moq.Position { group: 7000, frame: 0 }
+    assert fill.floor() == 0
+    assert fill.end() == 7001
+    let group = fill.accept(4000)?
+    defer moq.GroupProducer.release(move group)
+    group.write_frame(text_frame("history", key(4000)))?
+    group.finish()?
+    assert fill.wanted() is .None
+}
+
+@timeout(ms: 30000)
+test "a fill answers a start from its floor" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .Some(moq.TrackInfo { max_age: .None }))?
+        defer moq.TrackProducer.release(move track)
+        let requests = track.requests()?
+        defer moq.TrackRequests.release(move requests)
+        insert_group(requests, 10000)?
+        let reader = track.consume_ordered(.Some(from_start(7000)))?
+        defer moq.OrderedTrackConsumer.release(move reader)
+        scope {
+            let filling = fork { fill_from_floor(requests)? }
+            let first = try next_start(reader)
+            filling.join()?
+            assert first? == .Some(4000)
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a reader passes groups declared skipped or dropped" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .Some(moq.TrackInfo { max_age: .None }))?
+        defer moq.TrackProducer.release(move track)
+        let requests = track.requests()?
+        defer moq.TrackRequests.release(move requests)
+        let reader = track.consume_ordered(.Some(from_start(0)))?
+        defer moq.OrderedTrackConsumer.release(move reader)
+        requests.skip_groups(0, 2)?
+        requests.drop_groups(2, 4)?
+        insert_group(requests, 4)?
+        assert next_start(reader)? == .Some(4)
+        // A drop is not final, and a skip is.
+        insert_group(requests, 3)?
+        assert (try insert_group(requests, 1)).err() is .Some(_)
+        track.finish()?
+        assert (try requests.drop_groups(9, 10)).err() == .Some(.Closed)
+    }
+}
+
+@timeout(ms: 30000)
+test "a demand follows whether anyone reads" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .None)?
+        defer moq.TrackProducer.release(move track)
+        let demand = track.demand()?
+        defer moq.TrackDemand.release(move demand)
+        moq.TrackDemand.release(demand.share())
+        assert demand.name() == "data"
+        assert !demand.wanted()
+        // The first call answers at once, and the next waits for a change.
+        assert !demand.wanted_changed()?
+        {
+            let reader = track.consume(.None)?
+            defer moq.TrackConsumer.release(move reader)
+            assert demand.wanted_changed()?
+            assert demand.wanted()
+        }
+        assert !demand.wanted_changed()?
+        // It watches weakly: the wait ends with the track.
+        scope {
+            let waiting = fork { demand.wanted_changed()? }
+            track.close()
+            assert waiting.join().err() == .Some(.Closed)
+        }
+        demand.cancel()
+        assert (try demand.wanted_changed()).err() == .Some(.Cancelled)
+        assert (try demand.refresh()).err() == .Some(.Cancelled)
+    }
+}
+
+@timeout(ms: 30000)
+test "a refresh reaches the publisher, and the next group answers it" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let info = moq.TrackInfo { max_age: .None, refresh: moq.TrackRefresh { ratio: .Some(0) } }
+        let track = broadcast.publish_track("data", .Some(info))?
+        defer moq.TrackProducer.release(move track)
+        let demand = track.demand()?
+        defer moq.TrackDemand.release(move demand)
+        let arrival = track.consume(.None)?
+        defer moq.TrackConsumer.release(move arrival)
+        // The first reader of an empty track asks for its first group.
+        demand.refresh()?
+        let group = track.append_group(text_frame("key", key(0)))?
+        defer moq.GroupProducer.release(move group)
+        group.write_frame(text_frame("delta", key(0)))?
+        let quiet = try {
+            with_timeout(std.time.millis(50)) { demand.refresh()? }
+            false
+        } catch { std.tasks.Timeout {} => true, _ => ? }
+        assert quiet
+
+        scope {
+            let asking = fork { arrival.refresh()? }
+            let asked = try demand.refresh()
+            asking.join()?
+            asked?
+        }
+        let next = track.append_group(text_frame("key", key(1)))?
+        defer moq.GroupProducer.release(move next)
+        next.write_frame(text_frame("delta", key(1)))?
+        let ordered = track.consume_ordered(.None)?
+        defer moq.OrderedTrackConsumer.release(move ordered)
+        scope {
+            let asking = fork { ordered.refresh()? }
+            let asked = try demand.refresh()
+            asking.join()?
+            asked?
+        }
+    }
+}
+
+priv fn rendition(broadcast: Option<str>) -> moq.media.Rendition needs { moq.Native } {
+    let config = moq.media.Audio {
+        broadcast: broadcast.clone()
+        codec: "opus"
+        description: .None
+        sample_rate: 48000
+        channel_count: 2
+        bitrate: .None
+        container: .Legacy
+    }
+    .Audio { id: "data", config }
+}
+
+/// Resolve a rendition's broadcast and read the first frame of its track.
+priv fn read_resolved(broadcast: moq.BroadcastConsumer, reference: Option<str>) -> Option<str> needs { moq.Native } fails { moq.Error } {
+    let sibling = broadcast.resolve(rendition(reference))?
+    defer moq.BroadcastConsumer.release(move sibling)
+    read_track(sibling, "data")?
+}
+
+/// A route at `path` whose track holds `path` itself.
+priv fn route_named(origin: moq.OriginProducer, path: str) -> moq.TrackProducer needs { moq.Native } fails { moq.Error } {
+    let track = track_alone(origin, path)?
+    errdefer moq.TrackProducer.release(move track)
+    track.write_frame(text_frame(path, key(0)))?
+    track
+}
+
+@timeout(ms: 30000)
+test "a rendition resolves to the broadcast it names" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let catalog = route_named(origin, "room/cam")?
+        defer moq.TrackProducer.release(move catalog)
+        let source = route_named(origin, "room/source")?
+        defer moq.TrackProducer.release(move source)
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let cam = consumer.request("room/cam")?
+        defer moq.BroadcastConsumer.release(move cam)
+        assert read_resolved(cam, .None)? == .Some("room/cam")
+        assert read_resolved(cam, .Some("./source"))? == .Some("room/source")
+
+        // A broadcast on no origin has no sibling to name.
+        let alone = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move alone)
+        let standalone = alone.consume()?
+        defer moq.BroadcastConsumer.release(move standalone)
+        assert (try read_resolved(standalone, .Some("./source"))).err() == .Some(.UnresolvableBroadcast("source"))
+    }
+}
+
+/// Answer one track request, then watch its reader leave.
+priv fn serve_track(requests: moq.BroadcastRequests, text: str) -> str needs { moq.Native } fails { moq.Error } {
+    let request = next_track(requests)?
+    defer moq.TrackRequest.release(move request)
+    let name = request.name()?
+    let demand = request.demand()?
+    defer moq.TrackDemand.release(move demand)
+    assert demand.wanted()
+    let track = request.accept(.Some(moq.TrackInfo { max_age: .None }))?
+    defer moq.TrackProducer.release(move track)
+    assert (try request.name()).err() == .Some(.AlreadyResponded)
+    assert (try request.reject(1)).err() == .Some(.AlreadyResponded)
+    track.write_frame(text_frame(text, key(0)))?
+    until_unwanted(demand)?
+    track.finish()?
+    name
+}
+
+priv fn reject_track(requests: moq.BroadcastRequests, code: u16) needs { moq.Native } fails { moq.Error } {
+    let request = next_track(requests)?
+    defer moq.TrackRequest.release(move request)
+    request.reject(code)?
+}
+
+@timeout(ms: 30000)
+test "a track request is accepted or rejected" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let consumer = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move consumer)
+        // With no handler, an unknown track does not exist.
+        assert (try read_track(consumer, "events")).err() == .Some(.NotFound)
+        let requests = broadcast.requests()?
+        defer moq.BroadcastRequests.release(move requests)
+        scope {
+            let serving = fork { serve_track(requests, "on demand")? }
+            let read = try read_track(consumer, "events")
+            assert serving.join()? == "events"
+            assert read? == .Some("on demand")
+        }
+        scope {
+            let rejecting = fork { reject_track(requests, 7)? }
+            let refused = (try read_track(consumer, "other")).err()
+            rejecting.join()?
+            let .Some(.Protocol { details }) = refused else { fail ended() }
+            assert details.kind == .App
+            assert details.code == 64 + 7
+        }
+        requests.cancel()
+        let after = failure_of(try next_track(requests)) { move r => moq.TrackRequest.release(move r) }
+        assert after == .Some(.Cancelled)
+    }
+}
+
+/// Accept a track and let it go unfinished, then serve what its reader asks for again.
+priv fn serve_twice(requests: moq.BroadcastRequests, subscribed: std.sync.WaitFlag) needs { moq.Native } fails { moq.Error } {
+    {
+        let request = next_track(requests)?
+        defer moq.TrackRequest.release(move request)
+        let track = request.accept(.None)?
+        defer moq.TrackProducer.release(move track)
+        subscribed.wait_cancel(.None)
+    }
+    let request = next_track(requests)?
+    defer moq.TrackRequest.release(move request)
+    let track = request.accept(.None)?
+    defer moq.TrackProducer.release(move track)
+    track.write_frame(text_frame("served again", key(0)))?
+    track.finish()?
+}
+
+@timeout(ms: 30000)
+test "a requested track released while read is asked for again" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let requests = broadcast.requests()?
+        defer moq.BroadcastRequests.release(move requests)
+        let consumer = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move consumer)
+        let subscribed = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move subscribed)
+        scope {
+            let serving = fork { serve_twice(requests, subscribed)? }
+            let read = try read_twice_served(consumer, subscribed)
+            serving.join()?
+            assert read? == .Some("served again")
+        }
+    }
+}
+
+priv fn read_twice_served(broadcast: moq.BroadcastConsumer, subscribed: std.sync.WaitFlag) -> Option<str> needs { moq.Native } fails { moq.Error } {
+    // However the subscribe went, the producer stops waiting for it.
+    defer subscribed.notify_all()
+    let reader = broadcast.subscribe_track_ordered("data", .None)?
+    defer moq.OrderedTrackConsumer.release(move reader)
+    subscribed.notify_all()
+    text_of(reader.read_frame()?)
+}
+
+priv fn datagram(text: str, timestamp: moq.Timestamp) -> moq.Datagram {
+    moq.Datagram { timestamp, payload: std.bytes.of_str(text) }
+}
+
+@timeout(ms: 30000)
+test "datagrams arrive keyed by their timestamp" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        // A stream track of the same name is another track.
+        let stream = broadcast.publish_track("events", .None)?
+        defer moq.TrackProducer.release(move stream)
+        let info = moq.DatagramInfo { priority: 4, timescale: .Some(1000) }
+        let track = broadcast.create_datagrams("events", .Some(info))?
+        defer moq.DatagramProducer.release(move track)
+        moq.DatagramProducer.release(track.share())
+        let again = failure_of(try broadcast.create_datagrams("events", .None)) { move d => moq.DatagramProducer.release(move d) }
+        assert again == .Some(.Duplicate)
+        assert track.name()? == "events"
+        assert track.info()? == info
+        assert track.priority()? is .None
+
+        let reader = track.consume()?
+        defer moq.DatagramConsumer.release(move reader)
+        moq.DatagramConsumer.release(reader.share())
+        assert reader.name()? == "events"
+        assert reader.info()? == info
+        reader.set_priority(7)?
+        assert reader.priority()? == 7
+        assert track.priority_changed(.Some(0))? == .Some(7)
+        track.write(datagram("seven", at_ms(7)))?
+        assert (try track.write(datagram("untimed", key(8)))).err() is .Some(.Invalid { .. })
+        assert reader.recv()? == .Some(datagram("seven", at_ms(7)))
+        assert stream.largest()? is .None
+
+        let late = track.consume()?
+        defer moq.DatagramConsumer.release(move late)
+        track.write(datagram("eight", at_ms(8)))?
+        track.finish()?
+        // What was unread still arrives before the end.
+        assert late.recv()? == .Some(datagram("eight", at_ms(8)))
+        assert late.recv()? is .None
+        reader.cancel()
+        assert (try reader.recv()).err() == .Some(.Cancelled)
+        track.close()
+        assert (try track.write(datagram("late", at_ms(9)))).err() == .Some(.Closed)
+    }
+}
+
+@timeout(ms: 30000)
+test "releasing a datagram track unfinished drops its reader" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.create_datagrams("events", .None)?
+        let opened = try track.consume()
+        moq.DatagramProducer.release(move track)
+        let reader = opened?
+        defer moq.DatagramConsumer.release(move reader)
+        assert (try reader.recv()).err() == .Some(.Dropped)
+    }
+}
+
+/// Accept one datagram track and reject the next.
+priv fn serve_datagrams(requests: moq.DatagramRequests) needs { moq.Native } fails { moq.Error } {
+    {
+        let request = next_datagrams(requests)?
+        defer moq.DatagramRequest.release(move request)
+        moq.DatagramRequest.release(request.share())
+        assert request.name()? == "events"
+        assert request.priority()? == .Some(0)
+        let track = request.accept(.None)?
+        defer moq.DatagramProducer.release(move track)
+        assert (try request.name()).err() == .Some(.AlreadyResponded)
+        assert track.priority_changed(.None)? == .Some(0)
+        track.write(datagram("payload", key(0)))?
+        track.finish()?
+    }
+    let request = next_datagrams(requests)?
+    defer moq.DatagramRequest.release(move request)
+    request.reject(7)?
+}
+
+priv fn read_datagram(broadcast: moq.BroadcastConsumer, name: str) -> Option<moq.Datagram> needs { moq.Native } fails { moq.Error } {
+    let reader = broadcast.datagrams(name)?
+    defer moq.DatagramConsumer.release(move reader)
+    assert reader.info()? == moq.DatagramInfo {}
+    reader.recv()?
+}
+
+@timeout(ms: 30000)
+test "a datagram request is accepted or rejected" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let tracks = broadcast.requests()?
+        defer moq.BroadcastRequests.release(move tracks)
+        let requests = tracks.datagrams()?
+        defer moq.DatagramRequests.release(move requests)
+        let consumer = broadcast.consume()?
+        defer moq.BroadcastConsumer.release(move consumer)
+        scope {
+            let serving = fork { serve_datagrams(requests)? }
+            let read = try read_datagram(consumer, "events")
+            let refused = (try read_datagram(consumer, "other")).err()
+            serving.join()?
+            assert read? == .Some(datagram("payload", key(0)))
+            assert kind_of(refused) == .Some(.App)
+        }
+        requests.cancel()
+        let after = failure_of(try next_datagrams(requests)) { move r => moq.DatagramRequest.release(move r) }
+        assert after == .Some(.Cancelled)
+    }
+}
+
+/// Whether `reader` is still waiting for a group after a moment, which cancels the wait.
+priv fn times_out(reader: moq.TrackConsumer) -> bool needs { moq.Native, std.tasks.Tasks } fails { moq.Error } {
+    try {
+        with_timeout(std.time.millis(20)) { let _ = next_arrival(reader)? }
+        false
+    } catch { std.tasks.Timeout {} => true, _ => ? }
+}
+
+@timeout(ms: 30000)
+test "a wait cancelled again and again leaves the reader usable" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .Some(moq.TrackInfo { max_age: .None }))?
+        defer moq.TrackProducer.release(move track)
+        let reader = track.consume(.Some(from_start(0)))?
+        defer moq.TrackConsumer.release(move reader)
+        for i in 0..5 {
+            assert times_out(reader)?
+            write_group(track, "x", key(i))?
+            // The cancelled wait took nothing.
+            assert next_arrival(reader)? == .Some(i)
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "cancelling a scope ends its waits with Cancelled" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let origin = moq.OriginProducer.new(moq.OriginConfig {})
+        defer moq.OriginProducer.release(move origin)
+        let consumer = origin.consume()
+        defer moq.OriginConsumer.release(move consumer)
+        let claim = origin.claim("live", moq.RouteOptions {})?
+        defer moq.Claim.release(move claim)
+        let following = consumer.follow("room/cam")?
+        defer moq.Following.release(move following)
+        let announced = consumer.announced(moq.AnnounceConfig { prefix: "room" })?
+        defer moq.AnnounceConsumer.release(move announced)
+        scope {
+            let seeing = fork { next_seen(announced)? }
+            let following_on = fork { follow_once(following)? }
+            let claiming = fork { reject_next(claim, 1)? }
+            std.tasks.scope_token().cancel()
+            assert seeing.join().err() == .Some(.Cancelled)
+            assert following_on.join().err() == .Some(.Cancelled)
+            assert claiming.join().err() == .Some(.Cancelled)
+        }
+        // Only the waits ended: the claim stands, and both streams go on.
+        scope {
+            let rejecting = fork { reject_next(claim, 1)? }
+            let refused = request_failure(consumer, "live/cam")
+            rejecting.join()?
+            assert kind_of(refused) == .Some(.App)
+        }
+        let route = origin.route("room/cam", moq.RouteOptions {})?
+        defer moq.Route.release(move route)
+        assert follow_once(following)?
+        let .Some(event) = next_seen(announced)? else { fail ended() }
+        assert event.prefix == "room/cam"
+    }
+}
+
+@timeout(ms: 60000)
+test "64 tasks waiting on 64 tracks all wake" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let tracks = Vec.new_linear<moq.TrackProducer>()
+        defer Vec.drain_with(move tracks) { move t => moq.TrackProducer.release(move t) }
+        let readers = Vec.new_linear<moq.TrackConsumer>()
+        defer Vec.drain_with(move readers) { move r => moq.TrackConsumer.release(move r) }
+        for i in 0..64 {
+            tracks.push_linear(broadcast.publish_track("t$i", .None)?)
+            readers.push_linear(tracks[i].consume(.None)?)
+        }
+        let waiting = std.sync.Latch.new(64)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<Option<u64>, moq.Error>>()
+            for i in 0..64 {
+                tasks.push_linear(fork {
+                    waiting.count_down()
+                    next_arrival(readers[i])?
+                })
+            }
+            // Every task has a thread of its own by now, and the last ones are about to wait.
+            waiting.wait()
+            let written: u64 = 0
+            for i in 0..64 {
+                if (try tracks[i].write_frame(text_frame("x", key(i)))).is_ok() { written += 1 }
+            }
+            let starts: Vec<u64> = []
+            Vec.drain_with(move tasks) { move t =>
+                if t.join().ok() is .Some(.Some(start)) { starts.push(start) }
+            }
+            assert written == 64
+            starts.sort()
+            for i in 0..64 { assert starts[i] == i }
+        }
+    }
+}
+
+/// Write one group through a handle of this task's own, once it is its turn.
+priv fn write_as(move track: moq.TrackProducer, start: u64, turn: std.sync.Latch, next: std.sync.Latch) needs { moq.Native } fails { moq.Error } {
+    defer moq.TrackProducer.release(move track)
+    defer next.count_down()
+    turn.wait()
+    track.write_frame(text_frame("from $start", key(start)))?
+}
+
+@timeout(ms: 30000)
+test "a handle shared across tasks lives until its last release" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("data", .Some(moq.TrackInfo { max_age: .None }))?
+        let opened = try track.consume_ordered(.Some(from_start(0)))
+        let first = std.sync.Latch.new(1)
+        let second = std.sync.Latch.new(1)
+        let third = std.sync.Latch.new(1)
+        let wrote: Vec<bool> = []
+        scope {
+            let one = fork { write_as(track.share(), 1, first, second)? }
+            let two = fork { write_as(track.share(), 2, second, third)? }
+            first.count_down()
+            wrote.push(one.join().is_ok())
+            wrote.push(two.join().is_ok())
+        }
+        // Both tasks let go of theirs, which leaves this one.
+        wrote.push((try track.write_frame(text_frame("from 3", key(3)))).is_ok())
+        moq.TrackProducer.release(move track)
+        let reader = opened?
+        defer moq.OrderedTrackConsumer.release(move reader)
+        assert wrote == [true, true, true]
+        for i in 1..4 { assert text_of(reader.read_frame()?) == .Some("from $i") }
+        assert (try reader.read_frame()).err() == .Some(.Dropped)
+    }
+}
+
+test "a rate control starts at the most its policy allows" {
+    provide { moq.Native } {
+        let control = moq.RateControl.new(moq.RatePolicy { max_bps: 2_000_000, lower_bps: .Some(500_000) })
+        defer moq.RateControl.release(move control)
+        // A share released early takes nothing from its handle: every type does this once.
+        moq.RateControl.release(control.share())
+        assert control.target() == .Enabled(2_000_000)
+    }
+}
+
+/// An origin's only producer, and a listing that ends with it.
+priv struct Watched {
+    origin: moq.OriginProducer
+    announced: moq.AnnounceConsumer
+}
+
+priv fn watched() -> Watched needs { moq.Native } fails { moq.Error } {
+    let origin = moq.OriginProducer.new(moq.OriginConfig {})
+    errdefer moq.OriginProducer.release(move origin)
+    let consumer = origin.consume()
+    defer moq.OriginConsumer.release(move consumer)
+    let announced = consumer.announced(moq.AnnounceConfig {})?
+    Watched { origin: move origin, announced: move announced }
+}
+
+/// Whether the listing ended, within a moment.
+priv fn is_over(announced: moq.AnnounceConsumer) -> bool needs { moq.Native, std.tasks.Tasks } fails { moq.Error } {
+    try {
+        with_timeout(std.time.millis(50)) { next_seen(announced)? is .None }
+    } catch { std.tasks.Timeout {} => false, _ => ? }
+}
+
+@timeout(ms: 30000)
+test "a configuration lets go of the origins it is given others for" {
+    provide { moq.Native, std.tasks.PoolTasks } {
+        {
+            let Watched { origin, announced } = watched()?
+            defer moq.AnnounceConsumer.release(move announced)
+            let client = moq.client_defaults().with_origins(.Shared(move origin))
+            let held = try is_over(announced)
+            client = (move client).with_origins(moq.default_origins())
+            defer client.release()
+            assert held == .Ok(false)
+            assert next_seen(announced)? is .None
+        }
+        let Watched { origin, announced } = watched()?
+        defer moq.AnnounceConsumer.release(move announced)
+        let server = moq.server_defaults(.Generate(["localhost"])).with_origins(.Shared(move origin))
+        let held = try is_over(announced)
+        server = (move server).with_origins(moq.default_origins())
+        defer server.release()
+        assert held == .Ok(false)
+        assert next_seen(announced)? is .None
+    }
+}
+
+test "a negative duration reads as zero" {
+    provide { moq.Native } {
+        let broadcast = moq.BroadcastProducer.new()?
+        defer moq.BroadcastProducer.release(move broadcast)
+        let track = broadcast.publish_track("t", .Some(moq.TrackInfo { max_age: .Some(std.time.millis(-1)) }))?
+        defer moq.TrackProducer.release(move track)
+        let consumer = track.consume(.None)?
+        defer moq.TrackConsumer.release(move consumer)
+        assert consumer.info().max_age == .Some(std.time.millis(0))
+    }
+}

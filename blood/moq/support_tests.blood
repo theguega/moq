@@ -1,0 +1,86 @@
+/// What the test files share.
+namespace moq
+
+priv fn local_server(move origins: moq.SessionOrigins) -> moq.Server needs { moq.Native } fails { moq.Error } {
+    let config = moq.server_defaults(.Generate(["localhost"])).with_origins(move origins)
+    config.bind = .Some("127.0.0.1:0")
+    moq.Server.listen(move config)?
+}
+
+priv fn local_client() -> moq.Client needs { moq.Native } fails { moq.Error } {
+    moq.Client.new(local_client_config())?
+}
+
+priv fn local_client_config() -> moq.ClientConfig needs { moq.Native } {
+    let config = moq.client_defaults()
+    config.bind = .Some("127.0.0.1:0")
+    config.tls.trust = .Insecure
+    config
+}
+
+/// Accept one session and hold it until the peer leaves.
+priv fn serve_one(server: moq.Server) needs { moq.Native } fails { moq.Error } {
+    let .Some(request) = server.accept()? else { return }
+    defer moq.Request.release(move request)
+    let session = request.accept(moq.default_origins())?
+    defer moq.Session.release(move session)
+    // A peer that leaves closes the session, which is how this ends.
+    if (try session.closed()).err() is .Some(e) && !e.is_shutdown() { fail e }
+}
+
+/// Connect, and read the first frame of `broadcast`'s `track` as text.
+priv fn read_one(url: str, broadcast: str, track: str) -> str needs { moq.Native } fails { moq.Error } {
+    let client = local_client()?
+    defer moq.Client.release(move client)
+    let session = client.connect(url)?
+    defer moq.Session.release(move session)
+    let origin = session.consume()
+    defer moq.OriginConsumer.release(move origin)
+    let found = origin.request(broadcast)?
+    defer moq.BroadcastConsumer.release(move found)
+    let reader = found.subscribe_track(track, .None)?
+    defer moq.TrackConsumer.release(move reader)
+    let .Some(group) = reader.recv_group()? else { return "no group" }
+    defer moq.GroupConsumer.release(move group)
+    let .Some(frame) = group.read_frame()? else { return "no frame" }
+    Vec.into_str_lossy(frame.payload)
+}
+
+/// Why `result` failed, or `.None` once `drop` let go of what it returned.
+priv fn failure_of<T: ?Discard>(move result: Result<T, moq.Error>, drop: (move T) -> ()) -> Option<moq.Error> {
+    match move result {
+        .Ok(value) => {
+            drop(move value)
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+/// The kind of a protocol error, or `.None` for any other outcome.
+priv fn kind_of(error: Option<moq.Error>) -> Option<moq.ProtocolKind> {
+    match error {
+        .Some(.Protocol { details }) => .Some(details.kind),
+        _ => .None
+    }
+}
+
+/// A group key on a track with no timescale.
+priv fn key(value: u64) -> moq.Timestamp { moq.Timestamp { value, scale: .None } }
+
+priv fn at_ms(value: u64) -> moq.Timestamp { moq.Timestamp { value, scale: .Some(1000) } }
+
+priv fn text_frame(text: str, timestamp: moq.Timestamp) -> moq.Frame {
+    moq.Frame { payload: std.bytes.of_str(text), timestamp }
+}
+
+priv fn text_of(frame: Option<moq.Frame>) -> Option<str> {
+    match frame {
+        .Some(f) => .Some(Vec.into_str_lossy(f.payload.clone())),
+        .None => .None
+    }
+}
+
+/// Stands for a stream that ended where a test expected another item. The library never words an
+/// error so, which tells an end from a failure.
+priv fn ended() -> moq.Error { moq.Error.Internal("the stream ended") }

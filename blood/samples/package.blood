@@ -1,0 +1,5 @@
+/// The code samples in doc/lib/blood, which `just blood check` writes to `gen/` and compiles.
+Package {
+    name: "samples"
+    deps: [Dep { name: "moq", allow_ffi: true }]
+}
