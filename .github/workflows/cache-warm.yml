@@ -27,7 +27,8 @@ on:
 jobs:
   warm:
     name: Warm (${{ matrix.runner }})
-    if: github.ref == 'refs/heads/main'
+    # A fork has no credentials for the cache.
+    if: github.repository_owner == 'moq-dev' && github.ref == 'refs/heads/main'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     environment: cache-write

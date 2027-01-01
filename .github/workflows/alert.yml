@@ -78,7 +78,10 @@ jobs:
     # Cron suites alert only for schedules; publishing workflows also alert
     # when dispatched manually or chained after another release. Smoke also
     # alerts for the dispatch on `main` that follows a release.
+    #
+    # A fork has nobody to alert, and neither secret.
     if: >-
+      github.repository_owner == 'moq-dev' &&
       (github.event.workflow_run.conclusion == 'failure' ||
       github.event.workflow_run.conclusion == 'timed_out' ||
       (github.event.workflow_run.conclusion == 'cancelled' &&

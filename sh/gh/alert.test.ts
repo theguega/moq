@@ -7,9 +7,13 @@ import { coverage, issue, gate as runGate } from "./alert";
 const workflow = Bun.YAML.parse(await Bun.file(".github/workflows/alert.yml").text());
 const evaluate = new Function("github", "contains", "fromJSON", `return (${workflow.jobs.alert.if});`);
 const watched = workflow.on.workflow_run.workflows as string[];
-const condition = (run: { name: string; event: string; conclusion: string }) =>
+const condition = (run: { name: string; event: string; conclusion: string }, repository_owner = "moq-dev") =>
 	watched.includes(run.name) &&
-	evaluate({ event: { workflow_run: run } }, (values: string[], value: string) => values.includes(value), JSON.parse);
+	evaluate(
+		{ event: { workflow_run: run }, repository_owner },
+		(values: string[], value: string) => values.includes(value),
+		JSON.parse,
+	);
 
 for (const event of ["pull_request", "pull_request_target", "push", "schedule", "workflow_dispatch", "workflow_run"]) {
 	test(`alert policy for ${event}`, () => {
@@ -71,6 +75,12 @@ test("the receiver takes failed runs of main, and Discord the rest", () => {
 	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
 	expect(discord.if).toBe("${{ env.FORWARD == 'false' }}");
 	expect(workflow.jobs.forward.if).toContain("needs.alert.outputs.forward == 'true'");
+});
+
+test("a fork alerts nobody", () => {
+	const run = { name: "Cache warm", event: "push", conclusion: "failure" };
+	expect(condition(run)).toBe(true);
+	expect(condition(run, "fork")).toBe(false);
 });
 
 test("ordinary CI never subscribes to alerts", () => {
