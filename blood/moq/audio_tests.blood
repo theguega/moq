@@ -357,8 +357,10 @@ test "a reanchored microphone keeps the silence and ends twice" {
         producer.finish()?
         let heard = hear(reader, moq.audio.SampleFormat.f32())?
         assert heard.breaks == ["end@100000", "end@1100000"]
-        // Finished, it stays listed for whoever reads back.
-        assert catalog(source)?.audio.contains("mic")
+        // Finished, it stays listed for whoever reads back, through its last packet: the encoder's
+        // lookahead runs one past the microphone.
+        let listed = catalog(source)?.audio.get("mic")?
+        assert listed.start == .Some(0) && listed.end == .Some(1_120)
 
         assert (try speak(producer, 0, 2_000_000)) == .Err(.Closed)
         assert (try producer.reanchor()) == .Err(.Closed)

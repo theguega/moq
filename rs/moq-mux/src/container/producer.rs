@@ -1133,6 +1133,7 @@ where
 		if self.buffering.duration.is_zero() {
 			let (duration, bytes) = (frame.duration, frame.payload.len());
 			let (presented, keyframe) = (frame.timestamp, frame.keyframe);
+			let end = self.container.end(&frame);
 			if let Err(err) = self
 				.container
 				.write(&mut Writer::new(&self.inner, &mut open.created), &[frame])
@@ -1149,17 +1150,18 @@ where
 			// group, a timestamp that won't convert) leaves the producer usable, and the estimate's
 			// extrema never fall, so counting one would inflate the catalog for good.
 			self.written(source, presentation, timestamp, duration, bytes, keyframe);
-			self.reach.frame(presented, duration);
+			self.reached(presented, duration, end);
 			self.marker = None;
 		} else {
 			// Buffered frames count toward the rates on the way in instead. The flush that eventually
 			// writes them takes the track down with it when it fails, so there is nothing to unwind.
 			// Their place in the write order waits for that flush, which is when the transport has them.
 			let (duration, bytes) = (frame.duration, frame.payload.len());
-			self.reach.frame(frame.timestamp, duration);
+			let (presented, end) = (frame.timestamp, self.container.end(&frame));
 			open.buffer.push(frame);
 			self.marker = None;
 			let full = open.buffered_span() >= self.buffering.duration;
+			self.reached(presented, duration, end);
 			self.present(presentation, source);
 			self.estimator.rate(presentation, bytes);
 			self.observe_end(source, timestamp, duration);
@@ -1177,6 +1179,20 @@ where
 		self.measure(false);
 
 		Ok(true)
+	}
+
+	/// Note how far a written frame takes the track. An [`end`](super::Container::end) marker says
+	/// where the media before it stops and presents nothing itself.
+	fn reached(
+		&mut self,
+		presented: moq_net::Timestamp,
+		duration: Option<moq_net::Timestamp>,
+		end: Option<moq_net::Timestamp>,
+	) {
+		match end {
+			Some(end) => self.reach.end(end),
+			None => self.reach.frame(presented, duration),
+		}
 	}
 
 	/// Check `timestamp` against the groups before it and open a group for a keyframe, returning
