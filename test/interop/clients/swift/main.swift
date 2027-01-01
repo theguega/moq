@@ -182,8 +182,12 @@ func subscribe(_ session: Session, _ options: Options) async throws {
                     group.addTask { try await decode(broadcast, key, audio, options) }
                 }
             }
+            // No max for a finished broadcast: it is history, and the timeout bounds it. Before lite-05
+            // a bare FIN does not say which groups are owed, so each hop also waits out a stated max
+            // before it ends the track.
+            let max: TimeInterval? = options.frames == nil ? 5 : nil
             let config = Media.TrackConfig(
-                rendition: .video(id: id, config: video), subscription: .init(delay: .init(min: nil, max: 5)))
+                rendition: .video(id: id, config: video), subscription: .init(delay: .init(min: nil, max: max)))
             let media = try await Media.TrackConsumer.subscribe(broadcast: broadcast, config: config)
             defer { media.cancel() }
             var count = 0

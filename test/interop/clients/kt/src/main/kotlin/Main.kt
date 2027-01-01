@@ -147,8 +147,11 @@ private suspend fun BroadcastConsumer.readMedia(args: Map<String, String>, frame
         } while (catalog.video.isEmpty() || (frames == null && catalog.audio.isEmpty()))
 
         val (id, video) = catalog.video.entries.first()
-        val config =
-            MediaTrackConfig(VideoRendition(id, video), Subscription(Delay(null, maxDelay)))
+        // No max for a finished broadcast: it is history, and the timeout bounds it. Before lite-05 a
+        // bare FIN does not say which groups are owed, so each hop also waits out a stated max before
+        // it ends the track.
+        val max = if (frames == null) maxDelay else null
+        val config = MediaTrackConfig(VideoRendition(id, video), Subscription(Delay(null, max)))
         coroutineScope {
             if (frames == null) {
                 for ((key, audio) in catalog.audio) launch {
