@@ -403,8 +403,11 @@ int subscribe(
     auto subscription = moq::subscription_defaults();
     // A video reader that plays nothing out states no min, so a hole is waited for the max.
     subscription.delay.min = std::nullopt;
-    subscription.delay.max =
-        finish ? std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(timeout)) : MAX_DELAY;
+    subscription.delay.max = MAX_DELAY;
+    // No max for a finished broadcast: it is history, and the read deadline bounds it. Before lite-05
+    // a bare FIN does not say which groups are owed, so each hop also waits out a stated max before it
+    // ends the track.
+    if (finish) subscription.delay.max = std::nullopt;
     auto media = until(
         moq::MediaTrackConsumer::subscribe(consumer, {moq::Rendition::kVideo{id, video}, subscription}), read_deadline,
         "container consumer"

@@ -348,7 +348,10 @@ static void on_catalog(void *ud, int32_t catalog) {
         moq_video_config vcfg;
         memset(&vcfg, 0, sizeof(vcfg));
         if (moq_consume_video_config((uint32_t)catalog, 0, &vcfg) == 0) {
-            moq_delay delay = {.max_us = MAX_DELAY_US};
+            // No max for a finished broadcast: it is history, and the timeout bounds it. Before
+            // lite-05 a bare FIN does not say which groups are owed, so each hop also waits out a
+            // stated max before it ends the track.
+            moq_delay delay = {.max_us = MAX_DELAY_US, .max_unlimited = c->finish.enabled};
             int32_t track = moq_consume_video((uint32_t)catalog, 0, &delay, on_frame, ud);
             if (track > 0) {
                 pthread_mutex_lock(&c->mu);

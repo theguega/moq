@@ -204,8 +204,10 @@ async def _finish_subscribe(client: moq.Client, broadcast: str, frames: int) -> 
                 else:
                     raise RuntimeError("catalog ended without video")
                 id, video = next(iter(catalog.video.items()))
+                # No max: this is history, and the timeout bounds it. Before lite-05 a bare FIN does not
+                # say which groups are owed, so each hop also waits out a stated max before the end.
                 async with await moq.media.TrackConsumer.subscribe(
-                    consumer, id, video, subscription=moq.Subscription(delay=moq.Delay(min=None, max=MAX_DELAY))
+                    consumer, id, video, subscription=moq.Subscription(delay=moq.Delay(min=None, max=None))
                 ) as media:
                     count = 0
                     async for frame in media:

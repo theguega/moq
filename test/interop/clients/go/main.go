@@ -360,7 +360,9 @@ func finishSubscribe(ctx context.Context, client *moq.Client, broadcast string, 
 	for id, video = range catalog.Video {
 		break
 	}
-	media, err := moqmedia.NewTrackConsumer(ctx, consumer, moqmedia.TrackConfig{Rendition: moqmedia.VideoRendition(id, video), Subscription: &moq.Subscription{Delay: moq.Delay{Max: maxDelay}}})
+	// No max: this is history, and the timeout bounds it. Before lite-05 a bare FIN does not say
+	// which groups are owed, so each hop also waits out a stated max before it ends the track.
+	media, err := moqmedia.NewTrackConsumer(ctx, consumer, moqmedia.TrackConfig{Rendition: moqmedia.VideoRendition(id, video), Subscription: &moq.Subscription{Delay: moq.Delay{MaxUnlimited: true}}})
 	if err != nil {
 		return err
 	}

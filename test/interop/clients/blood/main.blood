@@ -333,13 +333,13 @@ priv fn playable(catalogs: moq.media.CatalogConsumer, finish: bool, deadline: De
     }
 }
 
-/// Subscribe to the catalog's first video rendition.
-priv fn subscribe_video(consumer: moq.BroadcastConsumer, catalog: moq.media.Catalog, max: std.time.Duration, deadline: Deadline) -> moq.media.TrackConsumer needs { moq.Native, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+/// Subscribe to the catalog's first video rendition, waiting for a hole up to `max`.
+priv fn subscribe_video(consumer: moq.BroadcastConsumer, catalog: moq.media.Catalog, max: Option<std.time.Duration>, deadline: Deadline) -> moq.media.TrackConsumer needs { moq.Native, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
     let id = catalog.video.keys_view()[0]
     let video = catalog.video.get(id) catch { NotFound {} => fail Failed { message: "no video" } }
     let subscription = moq.subscription_defaults()
     // A video reader that plays nothing out states no min, so a hole is waited for the max.
-    subscription.delay = moq.Delay { min: .None, max: .Some(max) }
+    subscription.delay = moq.Delay { min: .None, max }
     let config = moq.media.TrackConfig { rendition: .Video { id: id.clone(), config: video }, subscription: .Some(subscription) }
     until(deadline, "container consumer") { try moq.media.TrackConsumer.subscribe(consumer, config) }?
 }
@@ -366,7 +366,7 @@ priv fn subscribe(session: moq.Session, args: Args, deadline: Deadline) needs { 
     let catalogs = until(deadline, "catalog consumer") { try moq.media.CatalogConsumer.subscribe(consumer, std.time.nanos(0)) }?
     defer moq.media.CatalogConsumer.release(move catalogs)
     let catalog = playable(catalogs, false, deadline)?
-    let media = subscribe_video(consumer, catalog, MAX_DELAY, deadline)?
+    let media = subscribe_video(consumer, catalog, .Some(MAX_DELAY), deadline)?
     defer moq.media.TrackConsumer.release(move media)
 
     // Audio first: it has to arrive without a gap, and the video consumer keeps its first frame
@@ -401,7 +401,9 @@ priv fn subscribe_finished(session: moq.Session, args: Args) needs { moq.Native,
     let catalogs = until(deadline, "catalog consumer") { try moq.media.CatalogConsumer.subscribe(consumer, std.time.nanos(0)) }?
     defer moq.media.CatalogConsumer.release(move catalogs)
     let catalog = playable(catalogs, true, deadline)?
-    let media = subscribe_video(consumer, catalog, seconds(args.timeout), deadline)?
+    // No max: this is history, and the read deadline bounds it. Before lite-05 a bare FIN does not
+    // say which groups are owed, so each hop also waits out a stated max before it ends the track.
+    let media = subscribe_video(consumer, catalog, .None, deadline)?
     defer moq.media.TrackConsumer.release(move media)
 
     let total: u64 = 0
