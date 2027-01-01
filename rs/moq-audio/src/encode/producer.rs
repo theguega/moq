@@ -1081,22 +1081,28 @@ impl Producer {
 	}
 
 	/// Publish terminal packets after an empty frame that carries their logical endpoint, returning
-	/// where their group ends. They join the open group, since a subscriber with no delay budget
-	/// drops an unfinished group once a newer one arrives; with none open they start their own.
+	/// where their group ends and where the track does. They join the open group, since a subscriber
+	/// with no delay budget drops an unfinished group once a newer one arrives; with none open they
+	/// start their own.
 	fn publish_terminal(
 		track: &mut moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
 		recording: &Recording,
 		terminal: Terminal,
-	) -> Result<Timestamp, Error> {
+	) -> Result<(Timestamp, Timestamp), Error> {
+		let scale = terminal.start.scale().ok_or(moq_net::TimeOverflow)?;
+		let frame = Timestamp::from_scale(terminal.frame_size as u64, terminal.codec_rate as u64)?.convert(scale)?;
 		let keyframe = track.needs_keyframe();
 		track.write(MuxFrame::new(terminal.end, Bytes::new()).with_keyframe(keyframe))?;
 
 		// The group ends where the source does, unless the padding the codec needs to finish it
 		// starts past that: a group never ends below a frame of its own.
 		let mut end = terminal.end;
+		// The track ends there too, unless a packet starts at or past that: an exclusive end is past
+		// every packet.
+		let mut published = terminal.end;
 		for (index, packet) in terminal.packets.into_iter().enumerate() {
 			let offset = Timestamp::from_scale((index * terminal.frame_size) as u64, terminal.codec_rate as u64)?
-				.convert(terminal.start.scale().ok_or(moq_net::TimeOverflow)?)?;
+				.convert(scale)?;
 
 			let timestamp = terminal.start.checked_add(offset)?;
 			let bytes = packet.payload.len();
@@ -1105,10 +1111,13 @@ impl Producer {
 			if timestamp > end {
 				end = timestamp;
 			}
+			if timestamp >= published {
+				published = timestamp.checked_add(frame)?;
+			}
 		}
 
 		track.cut(Some(end))?;
-		Ok(end)
+		Ok((end, published))
 	}
 
 	/// Publish every sample written so far, mark a break in the published timeline, and reset
@@ -1172,7 +1181,14 @@ impl Producer {
 			return Err(cause);
 		}
 		match self.track {
-			Publish::Live(track) => Ok((*track).finish()?.hold),
+			Publish::Live(mut track) => {
+				// A packet doesn't say how long it lasts, so declare where the last one ends: the
+				// catalog lists the track until its history passes there.
+				if let Some(end) = self.published {
+					track.cut(Some(end))?;
+				}
+				Ok((*track).finish()?.hold)
+			}
 			Publish::Failed(err) => Err(err),
 		}
 	}
@@ -1255,7 +1271,7 @@ impl Producer {
 			return Ok(());
 		}
 		if discard_padding > 0 {
-			let cut = Self::publish_terminal(
+			let (cut, published) = Self::publish_terminal(
 				self.track.live()?,
 				&self.recording,
 				Terminal {
@@ -1269,6 +1285,7 @@ impl Producer {
 			// What resumes after a discontinuity opens a group, which starts past the newest frame:
 			// the terminal's End, at or before where its group was cut.
 			self.stamped = self.stamped.max(cut.as_micros()? as u64 + 1);
+			self.published = Some(published);
 			self.decoder_boundary = false;
 		} else {
 			for packet in packets {

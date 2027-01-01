@@ -598,6 +598,43 @@ async fn demand_follows_subscribers_and_closes_with_the_producer() {
 	assert!(closed.is_ok(), "{closed:?}");
 }
 
+/// A finished track's catalog entry declares where it ends, or history eviction never retires it:
+/// at the source's end, or past the last packet when the codec's lookahead carries one that far.
+#[tokio::test(start_paused = true)]
+async fn finish_declares_the_end_in_the_catalog() {
+	use super::super::Codec;
+
+	// Samples written, and the millisecond the track ends at. Opus drains a last packet at the source's end when
+	// that falls on a whole frame, and within its last frame otherwise.
+	for (codec, samples, end) in [
+		(Codec::Opus, 4_800, 120),
+		(Codec::Opus, 2_880, 80),
+		(Codec::Opus, 2_400, 50),
+		(Codec::Pcm, 4_800, 100),
+		(Codec::Pcm, 2_400, 50),
+	] {
+		for discontinuity in [false, true] {
+			let (broadcast, catalog) = publication();
+			let input = Input::new(48_000, Layout::Mono);
+			let config = Config::from_input(codec, &input);
+			let mut producer = Producer::new(&broadcast, catalog.clone(), input, &audio(config)).unwrap();
+			producer.write(&pcm_frame(&vec![0.1; samples], 0)).unwrap();
+			if discontinuity {
+				producer.discontinuity().unwrap();
+			}
+			let _hold = producer.finish().unwrap();
+
+			let rendition = catalog.snapshot().audio.renditions["audio"].clone();
+			assert_eq!(rendition.timescale, 1_000, "{codec:?}");
+			assert_eq!(
+				(rendition.start, rendition.end),
+				(Some(0), Some(end)),
+				"{codec:?} samples={samples} discontinuity={discontinuity}"
+			);
+		}
+	}
+}
+
 /// A finished publication may live as long as its broadcast; the codec and input
 /// allocation count must stay flat as more tracks retire on it.
 #[tokio::test(start_paused = true)]
