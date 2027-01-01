@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build moq-ffi, render the Blood bindings from it, and check, lint, and test blood/moq. The doc
+# Test the generator, build moq-ffi, render the Blood bindings from it, and check, lint, and test blood/moq. The doc
 # samples and the interop client compile against it in the same workspace (workspace.blood).
 #
 # --archive FILE checks a release archive instead: the package's tests and the doc samples, as a
@@ -67,6 +67,8 @@ fi
 
 python3 -I sh/blood/manifest.py check
 bash sh/clang-format.sh --check blood/moq
+# A host tool, as in render.sh.
+env -u CARGO_TARGET_DIR cargo test --locked --quiet --package uniffi-bindgen --features blood --bin uniffi-bindgen-blood
 sh/blood/stage.sh blood/moq
 samples blood/samples/gen
 blood check

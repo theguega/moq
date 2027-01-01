@@ -17,8 +17,8 @@ path = "src/main.rs"
 required-features = ["cli"]
 test = false
 
-# The Blood backend, which UniFFI does not ship. `just blood check` covers it by compiling and
-# running everything it renders.
+# The Blood backend, which UniFFI does not ship. `just blood check` runs its tests, and covers the
+# rest by compiling and running everything it renders.
 [[bin]]
 name = "uniffi-bindgen-blood"
 path = "src/blood/main.rs"
