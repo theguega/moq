@@ -1451,7 +1451,8 @@ pub enum MoqVideoRead {
 		/// An upper bound on how long until the next picture resumes.
 		duration: std::time::Duration,
 	},
-	/// The publisher stopped its encoder: it paused, switched source, or finished.
+	/// The publisher stopped its encoder: it paused or switched source. One that finishes can end
+	/// the track without it.
 	///
 	/// The stopped encoder's last pictures precede it; what follows comes from a fresh
 	/// encoder.

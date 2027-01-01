@@ -713,8 +713,8 @@ impl MoqAnnounceConsumer {
 
 #[uniffi::export]
 impl MoqFollowing {
-	/// Wait for the next change to the publisher identity serving the broadcast. Returns `Closed`
-	/// if cancelled or the origin is closed.
+	/// Wait for the next change to the publisher identity serving the broadcast. Returns
+	/// `Cancelled` once [`cancel`](Self::cancel) is called, or `Closed` once the origin is closed.
 	///
 	/// The first call resolves the identity serving the path, once one is announced. Each later
 	/// call returns another identity taking over, as a restarted publisher or a replacement
