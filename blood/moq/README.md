@@ -16,7 +16,7 @@
 
 Outside Nix, install the Blood version `workspace.blood` names, and Clang 16 or newer for it to link with.
 
-Only Linux x86_64 is tested. Linux arm64, macOS arm64, and Windows x64 have link settings and release archives, but nothing runs them.
+CI tests a source build on Linux x86_64 and arm64, macOS arm64, and Windows x64.
 
 ## Shape
 

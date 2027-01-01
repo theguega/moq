@@ -7,7 +7,7 @@ description: Blocking calls, linear handles, and structured cancellation for Blo
 
 `moq` for [Blood](https://github.com/anomalyco/blood): ordinary blocking calls that a task scope can cancel, handles the compiler makes you release, and errors as a plain enum. It covers all of `moq-ffi`, as [Python](/lib/py/) and [C++](/lib/cpp/) do.
 
-> **Early:** Blood is pre-alpha and breaks source between versions, so use exactly Blood 0.0.30. The package is tested only on Linux x86_64. Linux arm64, macOS arm64, and Windows x64 are wired up but untested.
+> **Early:** Blood is pre-alpha and breaks source between versions, so use exactly Blood 0.0.30. CI tests the package on Linux x86_64 and arm64, macOS arm64, and Windows x64, where Blood itself is experimental.
 
 ## Install
 

@@ -16,7 +16,9 @@ cd "$root"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/ffi}"
 cargo build-ffi
 sh/blood/render.sh "$CARGO_TARGET_DIR/debug" "$package"
+static=libmoq_ffi.a
+if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then static=moq_ffi.lib; fi
 # Blood refuses a symbolic link, and a hard link spares a copy.
 mkdir -p "$package/lib"
-ln -f "$CARGO_TARGET_DIR/debug/libmoq_ffi.a" "$package/lib/" 2>/dev/null ||
-    cp -f "$CARGO_TARGET_DIR/debug/libmoq_ffi.a" "$package/lib/"
+ln -f "$CARGO_TARGET_DIR/debug/$static" "$package/lib/" 2>/dev/null ||
+    cp -f "$CARGO_TARGET_DIR/debug/$static" "$package/lib/"

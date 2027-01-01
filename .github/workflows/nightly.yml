@@ -190,6 +190,10 @@ jobs:
       - name: Check platform audio encoders
         run: nix develop .#base --command just test priming-macos
 
+  # Changes below moq-ffi reach the Blood package without touching the paths its own pushes run on.
+  blood:
+    uses: ./.github/workflows/blood.yml
+
   # Native macOS and Windows coverage for main. Pushes to release run it too.
   platform:
     uses: ./.github/workflows/platform.yml

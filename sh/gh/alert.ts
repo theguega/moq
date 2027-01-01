@@ -110,7 +110,7 @@ const UNWATCHED = new Set(["pull_request", "pull_request_target", "merge_group",
 // Queue builds merge groups and the main candidate, reporting its verdict on the commit.
 // A Queue (pull request) dispatch only reports the skipped merge queue context on a branch head.
 // QUIC interop runs on a schedule only as a call from Weekly.
-const CI_ONLY = new Set(["Platform", "QUIC interop", "Quest", "Queue", "Queue (pull request)", "Runner VM"]);
+const CI_ONLY = new Set(["Blood", "Platform", "QUIC interop", "Quest", "Queue", "Queue (pull request)", "Runner VM"]);
 
 // Bun parses a bare `on:` key as boolean true (YAML 1.1), hence `true`.
 type Workflow = { name?: unknown; on?: unknown; true?: unknown };

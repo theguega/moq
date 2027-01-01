@@ -74,7 +74,7 @@ test("the receiver takes failed runs of main, and Discord the rest", () => {
 });
 
 test("ordinary CI never subscribes to alerts", () => {
-	for (const name of ["Check", "Platform", "Quest", "Queue"]) {
+	for (const name of ["Blood", "Check", "Platform", "Quest", "Queue"]) {
 		expect(watched).not.toContain(name);
 	}
 });
