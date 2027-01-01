@@ -34,5 +34,5 @@ mod wire;
 /// Only a program has a verdict, and so MIR.
 #[partial]
 fn main() -> u8 {
-    1
+    0
 }
