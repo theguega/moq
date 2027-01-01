@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Keep blood/moq/package.blood in step with what it repeats, and rewrite it for a release.
 
-`check` fails when the manifest's version or system libraries drift from their sources.
+`check` fails when the manifest's version or system libraries drift from their sources, or an
+install of the compiler does from the one workspace.blood names.
 
 `release NATIVE OUTPUT` prints the manifest a release archive carries, which fetches moq-ffi in
 place of the library a checkout stages in `lib/`. NATIVE holds the moq-ffi published for each
@@ -28,6 +29,8 @@ TARGETS = {
     "macos-arm64": ("aarch64-apple-darwin", "libmoq_ffi.a"),
     "windows-x64": ("x86_64-pc-windows-msvc", "moq_ffi.lib"),
 }
+# What installs the compiler workspace.blood names, and how each spells its version.
+PINS = {"nix/blood.nix": 'version = "{}";', ".github/actions/blood/action.yml": "VERSION: {}\n"}
 PLATFORMS = {"linux": "linux", "macos": "apple", "windows": "windows"}
 # What redistributing the library requires. Older moq-ffi archives lack some of them.
 NOTICES = ("LICENSE-APACHE", "LICENSE-MIT", "LICENSE-OPUS", "LICENSE-IJG", "LICENSE-OPENH264")
@@ -56,6 +59,10 @@ def listed(manifest, platform, field):
 def check(manifest):
     version = (PACKAGE / "VERSION").read_text().strip()
     errors = []
+    toolchain = re.search(r'toolchain: "([^"]+)"', (ROOT / "workspace.blood").read_text())[1]
+    for path, pin in PINS.items():
+        if pin.format(toolchain) not in (ROOT / path).read_text():
+            errors.append(f"{path} does not install workspace.blood's Blood {toolchain}")
     if f'version: "{version}"' not in manifest:
         errors.append(f"package.blood's version is not VERSION's {version}")
     if f'"moq-blood/{version}"' not in (PACKAGE / "config.blood").read_text():

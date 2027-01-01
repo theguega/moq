@@ -65,4 +65,5 @@ would prefer to the static one. `release-blood.yml` needs the pin, so dispatch i
 with the other two when activating one. Weekly release leaves it out: `main`'s
 wrapper can use `moq-ffi` APIs the pinned release lacks, and a shared minor cut
 clears the pin until the new archives exist. `just blood check` covers source
-builds in the merge queue.
+builds in the merge queue, and `blood.yml` runs it on every platform the package
+supports.

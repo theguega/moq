@@ -12,8 +12,11 @@ library=$(cd "$1" && pwd)
 package=$(cd "$2" && pwd)
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-metadata="$library/libmoq_ffi.so"
-if [[ "$(uname -s)" == Darwin ]]; then metadata="$library/libmoq_ffi.dylib"; fi
+case "$(uname -s)" in
+    Darwin) metadata="$library/libmoq_ffi.dylib" ;;
+    MINGW* | MSYS*) metadata="$library/moq_ffi.dll" ;;
+    *) metadata="$library/libmoq_ffi.so" ;;
+esac
 [[ -f "$metadata" ]] || {
     echo "Missing moq-ffi library: $metadata" >&2
     exit 1
